@@ -57,22 +57,21 @@ impl PsdOutMask {
     /// pixel), cut to the box of where it lets anything through — black
     /// everywhere else.
     pub fn from_coverage(page_w: u32, page_h: u32, coverage: &[f32]) -> PsdOutMask {
-        let (w, h) = (page_w as usize, page_h as usize);
         let grey: Vec<u8> = coverage
             .iter()
             .map(|c| (c.clamp(0.0, 1.0) * 255.0).round() as u8)
             .collect();
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                if grey.get(y * w + x).copied().unwrap_or(0) != 0 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x + 1);
-                    y1 = y1.max(y + 1);
-                }
-            }
-        }
+        Self::from_grey(page_w, page_h, &grey)
+    }
+
+    /// [`PsdOutMask::from_coverage`] of a page already in bytes.
+    pub fn from_grey(page_w: u32, page_h: u32, grey: &[u8]) -> PsdOutMask {
+        let w = page_w as usize;
+        let (x0, y0, x1, y1) = covered(w, page_h as usize, |y| {
+            let row = grey.get(y * w..(y + 1) * w).unwrap_or(&[]);
+            let first = row.iter().position(|g| *g != 0)?;
+            Some((first, row.iter().rposition(|g| *g != 0)?))
+        });
         let mut out = PsdOutMask {
             left: 0,
             top: 0,
@@ -97,6 +96,25 @@ impl PsdOutMask {
     }
 }
 
+/// The box round what is not clear, as left, top, right and bottom, `row`
+/// saying the first and the last such pixel of a row.
+fn covered(
+    w: usize,
+    h: usize,
+    row: impl Fn(usize) -> Option<(usize, usize)>,
+) -> (usize, usize, usize, usize) {
+    let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
+    for y in 0..h {
+        if let Some((first, last)) = row(y) {
+            x0 = x0.min(first);
+            y0 = y0.min(y);
+            x1 = x1.max(last + 1);
+            y1 = y + 1;
+        }
+    }
+    (x0, y0, x1, y1)
+}
+
 /// A layer or a group of them, bottom first as the page stacks them.
 #[derive(Debug, Clone)]
 pub enum PsdOutItem {
@@ -115,18 +133,21 @@ impl PsdOutLayer {
     /// A page-sized picture cut to the box of what it draws; `None` when
     /// it draws nothing at all.
     pub fn trimmed(name: &str, page_w: u32, page_h: u32, rgba: &[u8]) -> PsdOutLayer {
-        let (w, h) = (page_w as usize, page_h as usize);
-        let (mut x0, mut y0, mut x1, mut y1) = (w, h, 0, 0);
-        for y in 0..h {
-            for x in 0..w {
-                if rgba[(y * w + x) * 4 + 3] != 0 {
-                    x0 = x0.min(x);
-                    y0 = y0.min(y);
-                    x1 = x1.max(x + 1);
-                    y1 = y1.max(y + 1);
-                }
+        let w = page_w as usize;
+        let (x0, y0, x1, y1) = covered(w, page_h as usize, |y| {
+            let row = &rgba[y * w * 4..(y + 1) * w * 4];
+            // (A row of nothing said at once: most of a page is, round most
+            // layers.)
+            if row
+                .chunks(64)
+                .all(|some| some.iter().fold(0, |a, b| a | b) == 0)
+            {
+                return None;
             }
-        }
+            let mut row = row.chunks_exact(4);
+            let first = row.clone().position(|p| p[3] != 0)?;
+            Some((first, row.rposition(|p| p[3] != 0)?))
+        });
         let mut out = PsdOutLayer {
             name: name.to_string(),
             left: 0,

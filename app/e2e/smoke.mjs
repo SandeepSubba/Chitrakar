@@ -8826,8 +8826,10 @@ assert(
   assert(few > 0 && few <= many / 3, `simplified, it is a handful of anchors (${many} -> ${few})`);
   await pickTool("Move");
   const after = await look();
+  // (Within the half pixel it was given to move by: how wide the line is
+  // follows the hand's speed, so a spot may lie on its edge.)
   assert(
-    after.every((p, i) => p.every((v, c) => Math.abs(v - before[i][c]) <= 6)),
+    after.every((p, i) => p.every((v, c) => Math.abs(v - before[i][c]) <= (c === 3 ? 100 : 6))),
     `and draws the same picture (${after.join(" / ")} against ${before.join(" / ")})`,
   );
   await page.keyboard.press("Control+z");
@@ -35391,6 +35393,24 @@ assert(
   await pick("Transform", "Mirrored copy to the right");
   const at = [await p.locator('input[aria-label="X position"]').inputValue(), await rows()];
   assert(Math.abs(Number(at[0]) - 500) < 2 && at[1] === 3, `a mirrored copy stands edge to edge beside it (${at})`);
+  // Half a heart drawn with the Pen: its other half meets it at its ends.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("p");
+  for (const [x, y] of [[900, 450], [760, 400], [900, 620]]) {
+    await p.mouse.click(r.x + x * k, r.y + y * k);
+    await p.waitForTimeout(350);
+  }
+  await p.keyboard.press("Enter");
+  await p.keyboard.press("v");
+  await p.waitForTimeout(200);
+  await p.locator('input[aria-label="Stroke width"]').fill("20");
+  await p.locator('input[aria-label="Stroke width"]').press("Tab");
+  await p.waitForTimeout(200);
+  const box = async () => [Number(await p.locator('input[aria-label="X position"]').inputValue()), Number(await p.locator(".geo-w input").inputValue())];
+  const half = await box();
+  await pick("Transform", "Mirrored copy to the right");
+  const other = await box();
+  assert(Math.abs(half[0] + other[0] + other[1] - 1800) < 2, `a line's other half meets it at its ends (${half}; ${other}; ${said})`);
   await ctx.close();
 }
 
@@ -35607,6 +35627,38 @@ assert(
     `a piece dragged off just after healing is healed (${mole}; ${healed}; ${there}; left ${gone}; ${beside}; ${said})`,
   );
   await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  // And so with everything else a region is for, the heal still the layer
+  // picked: dragged from the healed spot itself, copied, cut away, nudged.
+  const kinds = () => p.locator(".layer-list li").count();
+  const upTo = async (n) => {
+    for (let i = 0; i < 12 && (await kinds()) > n; i++) await p.keyboard.press("Control+z"), await p.waitForTimeout(120);
+  };
+  await p.locator(".layer-list li").first().click();
+  await drag(300, 200, 600, 400);
+  const pressed = [await seen(600, 400), await seen(300, 200), await kinds()];
+  await upTo(2);
+  await p.locator(".layer-list li").first().click();
+  await p.keyboard.press("Control+j");
+  await p.waitForTimeout(400);
+  const copied = await kinds();
+  await drag(300, 200, 600, 400);
+  const copy = [await seen(600, 400), await seen(300, 200)];
+  await upTo(2);
+  await p.locator(".layer-list li").first().click();
+  // (From the menu: on a row, the key is the row's.)
+  await p.click('.menu-label:text-is("Edit")');
+  await p.waitForTimeout(150);
+  await p.locator(".menu-pop .menu-item", { hasText: /^Delete/ }).first().click();
+  await p.waitForTimeout(400);
+  const cut = [await seen(250, 250), await seen(300, 200), await kinds()];
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(300);
+  const back = [await seen(250, 250), await seen(300, 200)];
+  assert(
+    skin(pressed[0]) && !skin(pressed[1]) && pressed[2] > 2 && copied > 2 && skin(copy[1]) && skin(copy[0]) && !skin(cut[0]) && !skin(cut[1]) && cut[1][0] > 90 && cut[2] === 2 && back.every(skin),
+    `a region is the photograph's with the heal still picked (${pressed.join(" / ")}; ${copied}; ${copy.join(" / ")}; ${cut.join(" / ")}; ${back.join(" / ")}; ${said})`,
+  );
   await p.keyboard.press("Control+d");
   await p.click('button[aria-label="Crop"]');
   await p.waitForTimeout(200);

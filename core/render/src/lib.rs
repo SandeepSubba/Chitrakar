@@ -170,11 +170,8 @@ impl Surface {
 
     /// Encode to 8-bit sRGB RGBA (display/export edge).
     pub fn to_srgb8(&self) -> Vec<u8> {
-        let srgb8 = chitrakar_color::Srgb8::new();
-        let mut out = Vec::with_capacity(self.pixels.len() * 4);
-        for p in &self.pixels {
-            out.extend_from_slice(&srgb8.encode(*p));
-        }
+        let mut out = vec![0; self.pixels.len() * 4];
+        self.encode_srgb8_region(self.full_clip(), &mut out);
         out
     }
 
@@ -3697,6 +3694,29 @@ pub fn confines_nothing(doc: &Document, id: NodeId) -> bool {
         matches!(node.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
             || rewrites_what_is_under_it(doc, id)
     })
+}
+
+/// Whether a layer, or anything in it or in what it copies, draws by what is
+/// round it or under it: an adjustment, a filter, a clone. Such a one is
+/// drawn over the whole page; any other draws the same on a surface no
+/// larger than it covers.
+pub fn reads_round(doc: &Document, id: NodeId) -> bool {
+    let (mut next, mut seen) = (vec![id], std::collections::HashSet::new());
+    while let Some(at) = next.pop() {
+        let Ok(node) = doc.node(at) else {
+            return true;
+        };
+        if !seen.insert(at) {
+            continue;
+        }
+        match &node.kind {
+            NodeKind::Adjustment(_) | NodeKind::Filter(_) | NodeKind::Clone { .. } => return true,
+            NodeKind::Instance { of, .. } => next.push(*of),
+            _ => {}
+        }
+        next.extend(doc.children_of(at).unwrap_or(&[]));
+    }
+    false
 }
 
 pub fn rewrites_what_is_under_it(doc: &Document, id: NodeId) -> bool {
@@ -19604,28 +19624,66 @@ pub fn effect_pixels_held(
     )))
 }
 
+/// The box [`paint_pixels`] draws, in the layer's own space, and whether
+/// there is room to draw it. All of what is painted, unless that is a great
+/// deal more than the page: then what of it is on the page, or a stroke that
+/// ran far off one stopped the engine.
+fn paint_box(doc: &Document, id: NodeId) -> Result<Option<([f32; 4], bool)>, DocError> {
+    let node = doc.node(id)?;
+    let NodeKind::Paint { strokes } = &node.kind else {
+        return Ok(None);
+    };
+    let Some([mut x0, mut y0, mut x1, mut y1]) = painted_bounds(strokes) else {
+        return Ok(None);
+    };
+    let to_page = ancestor_space(doc, id).compose(node.transform);
+    let most = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        let (w, h) = (f64::from(x1 - x0).max(1.0), f64::from(y1 - y0).max(1.0));
+        w <= 16384.0 && h <= 16384.0 && w * h <= 16_000_000.0
+    };
+    if !most(x0, y0, x1, y1) {
+        let page = (0.0, 0.0, doc.meta.width as f32, doc.meta.height as f32);
+        if let Some(Bounds::Rect(a, b, c, d)) =
+            invert(to_page).map(|back| transformed_local_bounds(back, page))
+        {
+            (x0, y0) = (x0.max(a), y0.max(b));
+            (x1, y1) = (x1.min(c), y1.min(d));
+            if x1 <= x0 || y1 <= y0 {
+                return Ok(None);
+            }
+        }
+    }
+    let (x0, y0, x1, y1) = on_the_grid(to_page, (x0, y0, x1, y1));
+    let area = f64::from(x1 - x0) * f64::from(y1 - y0);
+    let room = x1 - x0 <= 16385.0
+        && y1 - y0 <= 16385.0
+        && area <= 134_000_000.0
+        && (area < 16_000_000.0 || can_have_each(&[area as usize * 16, area as usize * 5]));
+    Ok(Some(([x0, y0, x1, y1], room)))
+}
+
+/// Whether a paint layer can be drawn on its own: false for one with more
+/// to draw than there is memory for.
+pub fn paint_fits(doc: &Document, id: NodeId) -> bool {
+    !matches!(paint_box(doc, id), Ok(Some((_, false))))
+}
+
 /// A paint layer rendered on its own at one pixel per document unit,
 /// for an exporter whose format has no brush in it and has to hand the
-/// layer over as an image. `None` when the layer has no paint on it.
+/// layer over as an image. `None` when the layer has no paint on it, or
+/// more than there is room for ([`paint_fits`]).
 pub fn paint_pixels(doc: &Document, id: NodeId) -> Result<Option<PaintedPixels>, DocError> {
     let node = doc.node(id)?;
     let NodeKind::Paint { strokes } = &node.kind else {
         return Ok(None);
     };
-    let Some([x0, y0, x1, y1]) = painted_bounds(strokes) else {
+    let Some(([x0, y0, x1, y1], true)) = paint_box(doc, id)? else {
         return Ok(None);
     };
-    let (x0, y0, x1, y1) = on_the_grid(
-        ancestor_space(doc, id).compose(node.transform),
-        (x0, y0, x1, y1),
-    );
     let (w, h) = (
         (x1 - x0).ceil().max(1.0) as u32,
         (y1 - y0).ceil().max(1.0) as u32,
     );
-    if w > 16384 || h > 16384 {
-        return Ok(None);
-    }
     let t = Transform::translation(-x0, -y0);
     let Some(inv) = Inverse::of(t) else {
         return Ok(None);
@@ -19638,15 +19696,11 @@ pub fn paint_pixels(doc: &Document, id: NodeId) -> Result<Option<PaintedPixels>,
         y1: h,
     };
     lay_strokes(&mut surface, doc, strokes, t, inv, 1.0, clip);
-    let mut rgba8 = Vec::with_capacity((w * h) as usize * 4);
-    for px in &surface.pixels {
-        rgba8.extend_from_slice(&px.to_srgb8());
-    }
     Ok(Some(PaintedPixels {
         width: w,
         height: h,
         origin: [x0, y0],
-        rgba8,
+        rgba8: surface.to_srgb8(),
     }))
 }
 

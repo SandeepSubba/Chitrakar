@@ -193,7 +193,7 @@ export function BatchDialog({
     const kept = presets.find((p) => p.name === preset);
     const settings = JSON.stringify(kept ? withDefaults(kept.settings) : RAW_FIRST);
     const opts = {
-      longEdge: prefs.exportLongEdge,
+      longEdge: prefs.batchLongEdge,
       quality: prefs.jpegQuality,
       sharpen: prefs.exportSharpen,
       cameraData: prefs.exportCameraData,
@@ -330,11 +330,11 @@ export function BatchDialog({
             max={16384}
             integer
             blankAs={0}
-            show={prefs.exportLongEdge ? undefined : ""}
+            show={prefs.batchLongEdge ? undefined : ""}
             placeholder="Full size"
-            value={prefs.exportLongEdge}
+            value={prefs.batchLongEdge}
             disabled={!!running}
-            onValue={(v) => setPrefs({ exportLongEdge: v })}
+            onValue={(v) => setPrefs({ batchLongEdge: v })}
             aria-label="Batch long edge"
           />
           px

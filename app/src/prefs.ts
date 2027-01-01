@@ -153,6 +153,9 @@ export type Prefs = {
    * whatever the photograph's own — which then stands in for the scale;
    * 0 for none. */
   exportLongEdge: number;
+  /** The same for Export many photographs, on its own: a shoot sent out at
+   * 900 pixels had the next page exported as small. */
+  batchLongEdge: number;
   /** The kept development a batch was last made with, by name: "" for
    * the plain one. */
   batchPreset: string;
@@ -269,6 +272,7 @@ export const DEFAULTS: Prefs = {
   textFont: "",
   exportScale: 1,
   exportLongEdge: 0,
+  batchLongEdge: 0,
   batchPreset: "",
   exportCameraData: true,
   exportSharpen: 0,
@@ -464,6 +468,10 @@ export function clamp(p: Prefs): Prefs {
     exportLongEdge:
       typeof p.exportLongEdge === "number" && p.exportLongEdge > 0
         ? n(Math.round(p.exportLongEdge), 16, 16384, 0)
+        : 0,
+    batchLongEdge:
+      typeof p.batchLongEdge === "number" && p.batchLongEdge > 0
+        ? n(Math.round(p.batchLongEdge), 16, 16384, 0)
         : 0,
     jpegQuality: n(Math.round(p.jpegQuality), 1, 100, 92),
     // The engine keeps a bleed to 25 mm as well; held here so the field

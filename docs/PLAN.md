@@ -878,6 +878,16 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The two-hundredth, a recheck of the nine before and five whole jobs: a
+     region copied, cut, deleted, carried or nudged just after healing is
+     the photograph's, its heal with it, and half a drawing in lines meets
+     its mirrored half at its ends.
+     The hundred-and-ninety-eighth, large work: a painting that runs far off
+     its page is in the SVG and no longer stops the engine, a Photoshop file
+     of hundreds of copies or dozens of frames takes seconds and not a
+     minute, typing in thirty pages of text takes less than half the time
+     and its arrow keys a quarter, and a drag of thousands of paths a
+     quarter less.
      The hundred-and-ninety-seventh, damaged and hostile files: a line wound
      over itself twenty thousand times and a paragraph of forty thousand
      words draw in under a second, a Photoshop file of four thousand layers
@@ -13873,6 +13883,45 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninety-eighth audit (January 2027): large work.** Ten
+  large documents through the page itself. A soft stroke run far off the
+  page was drawn whole for an SVG: past what one piece of memory can be it
+  stopped the engine, and past 16,384 a side it was left out of the file
+  with nothing said; past sixteen megapixels only what of it is on the page
+  is drawn (`paint_box`), and more than there is room for is refused in
+  words. A layered PSD drew each live copy and each frame over the whole
+  page: whatever reads nothing round it (`reads_round`) is drawn over its
+  own box (300 copies 35 s to under 7; 48 frames from a minute). A letter in
+  a block of thirty pages had the block laid out twice more by the panel and
+  the typing box, at every arrow key too: both are kept while the words and
+  the fonts are (`ofText`), and the letters no face has are looked for when
+  the typing pauses (740 ms to 308; an arrow 260 to 62). A drag whose steps
+  are slow had the row's picture drawn again at each, and the picked layer
+  asked whether it reaches the page (1.35 s to 1.0 for 5,000 paths; what is
+  left is the drawing). Still slow, and said so while they are: PNG, JPEG
+  and PDF of a 100-megapixel photograph under ten adjustments, of 2,000
+  brush strokes and of a poster of twenty photographs, ten seconds to a
+  minute.
+
+  **A two-hundredth audit (January 2027): the nine before again, and five
+  whole jobs.** A poster for the press, twelve icons, a shoot of raws and
+  one of JPEGs, a page at three widths and a booklet were each made from an
+  empty page to their files, and nothing was lost. With a spot just healed
+  and so still the layer picked, a region was the heal's: Ctrl+C took a
+  layer that shows nothing, Ctrl+X and Delete took the heal and the blemish
+  was back, and a drag begun on the spot slid it off; all of them go to the
+  photograph it is on (`Session::healed_photograph`, `regionLayer` in
+  App.tsx). Mirrored copy measured a line by how thick it is and left its
+  two halves a line's width apart; a line left open is measured by where it
+  runs, and the copy's near side is put on the far side of what it is of.
+  Export many photographs keeps a long edge of its own
+  (`prefs.batchLongEdge`): the next document was exported as small. A
+  printed minus is read in every number box, and Refine edge and a region
+  nudged are named in the history. Left: Divide leaves a pale thread along a
+  curved cut, as its two edges are each softened; a turned box given one
+  side with the proportions loose leans over; with several layers picked
+  Move inside a region takes them whole.
+
   **A hundred-and-ninety-ninth audit (January 2027): the desktop app.** Rows
   chosen in the system's menu bar acted on the document behind an open
   window (Undo over the develop window took back the last layer); they wait

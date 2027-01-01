@@ -5770,6 +5770,9 @@ export function App() {
    * the rest are fetched from /fonts once per page load and registered
    * with the engine, which keeps them for good. */
   const [fontNames, setFontNames] = useState<string[]>(["DejaVu Sans"]);
+  const textWorked = useRef(new Map<string, { fonts: string[]; said: string; id: NodeId | null; is: unknown }>());
+  const textLater = useRef(0);
+  const [, setTextPaused] = useState(0);
   const fontsLoaded = useRef(false);
   useEffect(() => {
     if (!session || fontsLoaded.current) return;
@@ -7190,7 +7193,7 @@ export function App() {
     )
       return;
     try {
-      if (hide && deleting) session.delete_in_region(selected);
+      if (hide && deleting) session.delete_in_region(regionLayer());
       else session.mask_from_selection(selected, hide);
       // (Not the hole Delete makes: what is painted next is paint.)
       // The selection has done what it was for and goes, as elsewhere, in
@@ -10369,6 +10372,12 @@ export function App() {
         kept.mark = mark;
         kept.fresh.clear();
       }
+      // (Not in the middle of a drag: one whose steps take longer than the
+      // wait had the picture of what it drags drawn again at every one.)
+      while (session.previewing() && pointersDown.current.size > 0) {
+        await new Promise((done) => setTimeout(done, 150));
+        if (stopped) return;
+      }
       const todo = layers.filter((l) => inSight.has(l.id) && !kept.fresh.has(l.id));
       const lay = () => {
         if (!changed && kept.drawn) return;
@@ -12086,12 +12095,13 @@ export function App() {
       // A spot just healed or an adjustment just laid is still the one picked,
       // and has no box to carry: the photograph under it is what is meant.
       // (All of that went, and left the region where it was.)
-      const loose = session.reaches_page(selected!) || layerAt(selected!)?.kind === "clone";
+      const healed = regionLayer();
+      const loose = healed === selected && (session.reaches_page(selected!) || layerAt(selected!)?.kind === "clone");
       const under = over === undefined || !loose ? null : (pickedAround(over) ?? pressTakes(over));
-      const id = under !== null && layerAt(under)?.kind !== "artboard" && !heldByLock(under) ? under : selected!;
+      const id = under !== null && layerAt(under)?.kind !== "artboard" && !heldByLock(under) ? under : healed;
       const cuts = !session.reaches_page(id) && session.region_cuts(id);
       const was = JSON.parse(session.selection_json()) as Mask | null;
-      const onIt = over !== undefined && (over === id || pickedAround(over as NodeId) === id);
+      const onIt = over !== undefined && (over === id || (healed === id && over === selected) || pickedAround(over as NodeId) === id);
       if (was && regionMoved(was, 0, 0) && (onIt || (cuts && !e.shiftKey))) {
         drag.carries = { id, was, cuts, copy: e.altKey };
         drag.target = id;
@@ -16236,6 +16246,10 @@ export function App() {
    * page rather than the whole picked layer: there is a region, and one
    * layer to take it from, as the Delete key has long read it. */
   const aboutRegion = () => antRings.length > 0 && selected !== null && selectionSet.length === 1;
+  /** The layer a region is taken out of: the picked one, or the photograph a
+   * spot was just healed on, which leaves the spot picked. Copied, cut or
+   * deleted so, the heal alone went, and the blemish was back. */
+  const regionLayer = (): NodeId => (session?.healed_photograph(selected!) as NodeId | undefined) ?? selected!;
 
   /** The frame what is copied came out of, where all of it came out of one,
    * for a paste to put it back there as one: the layers of it, as they lay,
@@ -16304,9 +16318,9 @@ export function App() {
     try {
       // With a region picked out, what is inside it is what is copied:
       // the layer wearing the region, where the whole layer went.
-      if (aboutRegion()) session.copy_region(selected!);
+      if (aboutRegion()) session.copy_region(regionLayer());
       else session.copy_nodes(new Float64Array(selectionSet));
-      whereCopied(session, withoutNested(selectionSet));
+      whereCopied(session, aboutRegion() ? [regionLayer()] : withoutNested(selectionSet));
     } catch (err) {
       alert(`Copy: ${said(err)}`);
       return false;
@@ -17015,7 +17029,9 @@ export function App() {
     // The engine's word, which also knows a live copy of one and a group
     // holding one.
     const wide = (id: NodeId) => session?.reaches_page(id) ?? false;
-    return ids.every(wide) ? ids : ids.filter((id) => !wide(id));
+    // (One alone is itself either way; asked of a group of five thousand
+    // paths at every step of a drag, it was a tenth of a second of each.)
+    return ids.length < 2 || ids.every(wide) ? ids : ids.filter((id) => !wide(id));
   };
   const movableSelection = boxedOnly(withoutNested(selectionSet).filter((id) => !heldByLock(id)));
 
@@ -17160,16 +17176,17 @@ export function App() {
       // And with Move, what is picked out of a layer, off it and along with
       // the region, as a drag from inside it does: the whole photograph went,
       // and after a drag the region was left behind, for the next to cut by.
-      if (tool === "Move" && aboutRegion() && !selectedLocked() && !e.ctrlKey && !e.metaKey && !session.reaches_page(selected!) && layerAt(selected!)?.kind !== "clone") {
+      if (tool === "Move" && aboutRegion() && !selectedLocked() && !e.ctrlKey && !e.metaKey && !session.reaches_page(selected!) && layerAt(regionLayer())?.kind !== "clone") {
+        const from = regionLayer();
         const was = JSON.parse(session.selection_json()) as Mask | null;
         const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
         const region = was && regionMoved(was, step[0] * k, step[1] * k);
-        const cuts = region && session.region_cuts(selected!);
-        if (region && (cuts || session.region_over(selected!))) {
+        const cuts = region && session.region_cuts(from);
+        if (region && (cuts || session.region_over(from))) {
           e.preventDefault();
           try {
-            const made = cuts ? (Array.from(session.float_region(selected!)) as NodeId[]) : [selected!];
-            made.forEach((m) => cuts && madeOver(session, m, selected!));
+            const made = cuts ? (Array.from(session.float_region(from)) as NodeId[]) : [from];
+            made.forEach((m) => cuts && madeOver(session, m, from));
             const moves = translateAll(
               made.map((m) => ({ id: m, t0: toTransform(session.transform_of(m)) })),
               step[0] * k,
@@ -19082,6 +19099,7 @@ export function App() {
   }
 
   let selectedKind: NodeKind | null = null;
+  let kindSaid = "";
   let selectedMask: Mask | null = null;
   let selectedEffects: Effect[] = [];
   if (session && selectedLayer) {
@@ -19089,9 +19107,8 @@ export function App() {
       // (Without the strokes of what is brushed, nor the points of a mask
       // that is an outline, which nothing here reads: what sends the mask
       // back asks for it whole.)
-      selectedKind = JSON.parse(
-        session.kind_brief_json(selectedLayer.id),
-      ) as NodeKind;
+      kindSaid = session.kind_brief_json(selectedLayer.id);
+      selectedKind = JSON.parse(kindSaid) as NodeKind;
       selectedMask = JSON.parse(
         session.mask_brief_json(selectedLayer.id),
       ) as Mask | null;
@@ -19102,6 +19119,26 @@ export function App() {
       selectedKind = null;
     }
   }
+  /** What is worked out of the picked text by laying it all out again, kept
+   * while neither it nor the fonts have changed: thirty pages in one block
+   * were laid out twice more at every arrow key. */
+  const ofText = <T,>(what: string, make: () => T, later = false): T => {
+    const was = textWorked.current.get(what);
+    const current = was && was.fonts === fontNames && was.said === kindSaid && was.id === selected;
+    if (current) return was.is as T;
+    // What can wait for a pause in the typing does, in a long one.
+    if (later && kindSaid.length > 20_000 && was?.id === selected) {
+      window.clearTimeout(textLater.current);
+      textLater.current = window.setTimeout(() => {
+        textWorked.current.delete(what);
+        setTextPaused((n) => n + 1);
+      }, 700);
+      return was.is as T;
+    }
+    const is = make();
+    textWorked.current.set(what, { fonts: fontNames, said: kindSaid, id: selected, is });
+    return is;
+  };
   // The line picked, for the next to be like it, and where it stands.
   ruleAt = null;
   if (session && selected !== null && selectedKind && typeof selectedKind === "object" && "Vector" in selectedKind) {
@@ -19685,8 +19722,9 @@ export function App() {
     // With a region picked out, what of the layer is inside it.
     if (aboutRegion()) {
       try {
-        const made = Array.from(session.duplicate_region(selected!)) as NodeId[];
-        for (const copy of made) madeOver(session, copy, selected, selectionSet);
+        const from = regionLayer();
+        const made = Array.from(session.duplicate_region(from)) as NodeId[];
+        for (const copy of made) madeOver(session, copy, from, from === selected ? selectionSet : [from]);
         setSelected(made[0] ?? null);
         setMultiSel(made.slice(1));
         refresh(session);
@@ -27887,7 +27925,7 @@ export function App() {
               // By its lines, not by the block, whose width has the room an
               // italic leans into: read as a long word, one line of leaned
               // text was typed over a slab of the panel's colour.
-              const [least, most, widest] = spec.width > 0 ? session.wrap_room(selected) : [];
+              const [least, most, widest] = spec.width > 0 ? ofText("room", () => session.wrap_room(selected)) : [];
               const wide =
                 widest !== undefined && widest > spec.width + 0.5 && (spec.align === "Center" || spec.align === "Right")
                   ? widest
@@ -30186,7 +30224,7 @@ export function App() {
                       (l) => l.kind === "vector" && l.id !== selectedLayer.id,
                     )
                     .map((l) => ({ id: l.id, name: l.name }))}
-                  lacking={session && selectedLayer.kind === "text" ? session.letters_missing(selectedLayer.id) : ""}
+                  lacking={session && selectedLayer.kind === "text" ? ofText("lacking", () => session.letters_missing(selectedLayer.id), true) : ""}
                   onAddFont={askFonts}
                   onFont={(font) => setPrefs({ textFont: font })}
                   onTypeSize={(em) => session && typeSizes.current.set(session, em)}

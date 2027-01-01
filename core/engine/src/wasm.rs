@@ -931,6 +931,12 @@ impl WasmSession {
             .collect()
     }
 
+    /// `Session::healed_photograph`.
+    pub fn healed_photograph(&self, id: f64) -> Option<f64> {
+        let found = self.inner.healed_photograph(NodeId(id as u64))?;
+        Some(found.0 as f64)
+    }
+
     /// `Session::region_cuts`.
     pub fn region_cuts(&self, id: f64) -> bool {
         self.inner.region_cuts(NodeId(id as u64))

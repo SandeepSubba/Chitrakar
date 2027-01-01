@@ -82,6 +82,7 @@ same(settleTyped("1.920", 1, true, false), "1.920", "a point typed as well is a 
 same(settleTyped("1.920", 1, false, true), "1.920", "in a comma-decimal language");
 same(settleTyped("1.920", 0, false, false), "1.920", "no comma typed");
 same(settleTyped("-3.000", 1, false, false), "-3000", "negative thousands");
+same(plainDigits("\u221220"), "-20", "a minus as it is printed");
 same(plainDigits("٠١٢٣٤٥٦٧٨٩"), "0123456789", "every Arabic-Indic digit");
 same(plainDigits("１２０ ５０．５ １００＋２０ १२३"), "120 50.5 100+20 123", "full-width digits and marks, and Devanagari ones");
 same(readWritten("١٢٫٥", false), "12.5", "Arabic's own decimal mark");

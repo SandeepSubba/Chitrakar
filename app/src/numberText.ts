@@ -19,6 +19,8 @@ export function plainDigits(text: string): string {
     // Arabic's own decimal and thousands marks.
     .replace(/\u066b/g, ".")
     .replace(/\u066c/g, "")
+    // A minus as it is printed, copied out of a page.
+    .replace(/\u2212/g, "-")
     // Full width, as an input method left on writes them: １２０, ５０．５.
     .replace(/[\uff01-\uff5e]/g, (c) => String.fromCharCode(c.charCodeAt(0) - 0xfee0))
     .replace(/[^\u0000-\u065f]/g, (c) => {
