@@ -878,6 +878,15 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-ninety-seventh, damaged and hostile files: a line wound
+     over itself twenty thousand times and a paragraph of forty thousand
+     words draw in under a second, a Photoshop file of four thousand layers
+     opens at once, a faded healed photograph keeps its colours in a PDF.
+     The hundred-and-ninety-ninth, the desktop app: the system's menu bar
+     waits behind a window and its old rows are let go of, Save says when
+     its file has been moved and asks after a Restore when it has been
+     changed, Print on a Mac prints, a graphics card that stops answering
+     gives the page back.
      The hundred-and-ninety-sixth, other languages: a press never lands inside a Hindi or Thai
      letter, a double press picks a word of Japanese, full-width digits are numbers; and a
      page slow to draw follows a zoom stretched.
@@ -13864,6 +13873,38 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninety-ninth audit (January 2027): the desktop app.** Rows
+  chosen in the system's menu bar acted on the document behind an open
+  window (Undo over the develop window took back the last layer); they wait
+  now, as the page's keys do. Each time the menu was made again the last
+  one's three hundred rows were kept, and Windows gives a program no more
+  menus after some hundred and seventy of them: the old ones are closed, and
+  only one is made at a time. Save of a file moved, renamed or deleted
+  outside made a second one where it had been and said nothing; it says so,
+  and the next Save asks where. The stamp that tells whether another program
+  has changed the file goes into the draft, so that is asked after a Restore
+  as well. A Mac's web view prints the window's own page and no frame's, so
+  File › Print did nothing there: the sheets are laid in the page for the
+  printer alone (not tried on a Mac here). Hide, Services and their like are
+  in the menu on a Mac only; on Windows, Hide hid the window for good. A
+  graphics card reset mid-frame froze the page: the shell answers that it
+  has none, and the page waits half a minute at most. The font window keeps
+  its keys after a font that could not be read, the window asks before it is
+  closed on files half written, and Find reads Vietnamese whichever way its
+  accents were typed.
+
+  **A hundred-and-ninety-seventh audit (January 2027): damaged and hostile
+  files.** Nothing crashed the engine; what was left was slow or wrong. A
+  wide line wound over itself was worked out piece by piece wherever it
+  crossed itself: pieces inside what is already covered are passed over (2.9
+  s to 0.45 for 20,000 points, 40 wide). A paragraph's reading direction was
+  worked out anew for each of its lines (14 s to 0.8 for 40,000 words). A
+  batch of commands that nests nothing no longer walks the whole tree after
+  each (a PSD of 4,000 layers, 9.5 s to 0.2). In a PDF, a photograph healed
+  and then faded or blended was written with the heal laid on at full
+  strength in the wrong colours. A `.chitra` whose manifest is not text is
+  refused in words.
+
   **A hundred-and-ninety-sixth audit (January 2027).** Words, numbers and keys of
   elsewhere. A press or a drag in text typed on the canvas could end between a Hindi
   consonant and its vowel sign, a Thai letter and its mark or an e and the accent typed

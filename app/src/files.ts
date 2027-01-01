@@ -12,6 +12,7 @@
 import { ask } from "./ask";
 import { joined } from "./chitraFile";
 import { isTauri, onMobile } from "./nativeMenu";
+import { whileHeld } from "./leaving";
 
 /** One line of a panel's "files of type" list. */
 export type Filter = { name: string; extensions: string[] };
@@ -310,7 +311,7 @@ export async function writeFiles(
     const [f] = files;
     const path = await chooseToSave(title, f.name, near, filtersFor(f.name));
     if (!path) return false;
-    await writePath(path, f.make());
+    await whileHeld(() => writePath(path, f.make()));
     return true;
   }
   // A phone has no folders to choose. Where it can share, the files go
@@ -327,7 +328,11 @@ export async function writeFiles(
   const there = await call<string[]>("already_there", { paths });
   if (there.length > 0 && !(await ask(replacing(there)))) return false;
   const made = files.map((f) => f.make());
-  for (const [i, path] of paths.entries()) await writePath(path, made[i]);
+  // (The window asks before it is closed on them: closed half way through a
+  // set, it left some of it unwritten and said nothing.)
+  await whileHeld(async () => {
+    for (const [i, path] of paths.entries()) await writePath(path, made[i]);
+  });
   return true;
 }
 

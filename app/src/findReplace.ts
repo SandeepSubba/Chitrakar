@@ -43,9 +43,13 @@ function alike(c: string, matchCase: boolean): string {
   return c.normalize("NFD");
 }
 
+/** A text's letters, each with the accents typed after it: their order is
+ * settled over the lot ("ệ" typed as ê and a dot, or as one). */
+const letters = (text: string): string[] => text.match(/[^][\u0300-\u036f]*/gu) ?? [];
+
 /** A name as one typed to find it may be written. */
 export function plainly(text: string): string {
-  return [...text].map((c) => alike(c, false)).join("").toLowerCase().replace(/i\u0307/g, "i");
+  return letters(text).map((c) => alike(c, false)).join("").toLowerCase().replace(/i\u0307/g, "i");
 }
 
 /** Where `find` is in `text`, left to right and never overlapping, as
@@ -53,7 +57,7 @@ export function plainly(text: string): string {
 export function matchesIn(text: string, find: string, opts: FindOptions): [number, number][] {
   const plain = (s: string) => /^[\u0000-\u007f]*$/.test(s);
   const same = plain(text) && plain(find);
-  const re = pattern(same ? find : [...find].map((c) => alike(c, opts.matchCase)).join(""), opts);
+  const re = pattern(same ? find : letters(find).map((c) => alike(c, opts.matchCase)).join(""), opts);
   if (!re) return [];
   const out: [number, number][] = [];
   if (same) {
@@ -65,7 +69,7 @@ export function matchesIn(text: string, find: string, opts: FindOptions): [numbe
   const places = new Map<number, number>();
   const parts: string[] = [];
   let [at, here] = [0, 0];
-  for (const c of text) {
+  for (const c of letters(text)) {
     places.set(at, here);
     const part = alike(c, opts.matchCase);
     parts.push(part);

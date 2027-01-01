@@ -55659,6 +55659,19 @@ mod tests {
         if let Ok(dir) = std::env::var("CHITRAKAR_KEEP") {
             std::fs::write(format!("{dir}/healed.pdf"), &pdf).unwrap();
         }
+        // Half clear, the two are laid on the page as the one picture they
+        // make: the spot by itself went on whole, and the photograph round it
+        // in other colours than the page's.
+        healed
+            .apply(Command::SetOpacity {
+                id: photo,
+                opacity: 0.5,
+            })
+            .unwrap();
+        let pdf = healed.export_pdf().unwrap();
+        assert!(!pdf
+            .windows(36)
+            .any(|w| w == b"/Subtype /Image /Width 3 /Height 2 "));
     }
 
     /// A photograph toned by an adjustment of its own takes its healing into

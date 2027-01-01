@@ -58,6 +58,11 @@ export function FontDialog({
   useEffect(() => {
     list.current?.querySelector(".picked")?.scrollIntoView({ block: "nearest" });
   }, [at]);
+  // Its button, pressed, is greyed while the font is read and loses the keys
+  // to the page: one that could not be read left Escape doing nothing.
+  useEffect(() => {
+    if (busy === null && !document.activeElement?.closest(".font-dialog, .ask-scrim")) find.current?.focus({ preventScroll: true });
+  }, [busy]);
   const sample = text.trim().slice(0, 28) || "The quick brown fox";
   return (
     <div className="modal-scrim" onPointerDown={(e) => e.target === e.currentTarget && onClose()}>

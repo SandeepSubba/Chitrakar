@@ -14,6 +14,7 @@ const here = dirname(fileURLToPath(import.meta.url));
 const src = readFileSync(join(here, "..", "src", "files.ts"), "utf8")
   .replace(/import \{[^}]*\} from "\.\/nativeMenu";/, "const isTauri = () => false, onMobile = () => false;")
   .replace(/import \{[^}]*\} from "\.\/chitraFile";/, "const joined = (b) => b;")
+  .replace(/import \{[^}]*\} from "\.\/leaving";/, "const whileHeld = (work) => work();")
   .replace(/import \{[^}]*\} from "\.\/ask";/, "const ask = () => true;");
 const js = (await transform(src, { loader: "ts", format: "esm" })).code;
 const tmp = join(here, "out", "files.generated.mjs");

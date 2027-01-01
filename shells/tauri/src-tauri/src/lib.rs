@@ -28,8 +28,11 @@ mod system_fonts;
 /// silhouette is a few tens of kilobytes encoded and a couple of
 /// megabytes raw, and it has to cross from the shell into the webview,
 /// where that is the difference between instant and a visible pause.
+///
+/// Away from the window's own thread: a model thinks for seconds, and the
+/// window stood still for them.
 #[tauri::command]
-fn subject_matte(png: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
+async fn subject_matte(png: tauri::ipc::Request<'_>) -> Result<tauri::ipc::Response, String> {
     let page = files::sent(png.body())?;
     match subject::matte(&page)? {
         // Encoded here rather than in the webview so the bytes never
@@ -301,6 +304,7 @@ fn opened_while_running(app: &tauri::AppHandle, event: tauri::RunEvent) {
 fn second_copy(app: &tauri::AppHandle, args: Vec<String>, cwd: String) {
     use tauri::{Emitter, Manager};
     if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
         let _ = window.unminimize();
         let _ = window.set_focus();
     }

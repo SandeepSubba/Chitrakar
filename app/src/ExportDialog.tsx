@@ -125,7 +125,7 @@ const FORMATS: Record<
     scales: false,
     area: false,
     shows: false,
-    note: "RGB with transparency; CMYK when a press profile is loaded, every colour separated through it afresh: black type is four inks there. A PDF keeps the inks as they were given, and a CMYK picture’s own where no adjustment or effect is laid on it.",
+    note: "RGB with transparency; CMYK when a press profile is loaded, every colour separated through it afresh: black type is four inks there. A PDF keeps the inks as they were given, and a CMYK picture’s own where no adjustment or effect is laid on it; what is healed or cloned on one is separated afresh.",
   },
   psd: {
     label: "PSD",

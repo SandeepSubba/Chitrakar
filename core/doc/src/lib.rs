@@ -138,7 +138,7 @@ pub enum DocError {
     BadCanvasSize(u32, u32),
     #[error("that would make a copy of itself")]
     InstanceCycle,
-    #[error("the layers are not a tree: {0:?} is reached more than once")]
+    #[error("the layers are not a tree: one of them is inside itself, or in two places")]
     NotATree(NodeId),
     #[error("layers cannot be nested more than {limit} deep, copies of copies counted as nesting")]
     TooDeep { limit: usize },
@@ -2021,19 +2021,27 @@ impl Document {
         }
     }
 
+    /// Whether a command can put one layer inside another, or make a copy of
+    /// one: a batch where any of its own can. (A Photoshop file's layers are
+    /// each drawn alone by a batch that only hides and shows, and four
+    /// thousand of them walked the whole document eight thousand times.)
+    fn can_nest(cmd: &Command) -> bool {
+        match cmd {
+            Command::AddNode { .. }
+            | Command::MoveNode { .. }
+            | Command::SetKind { .. }
+            | Command::RestoreSubtree { .. } => true,
+            Command::Batch(all) => all.iter().any(Self::can_nest),
+            _ => false,
+        }
+    }
+
     /// Apply a command, returning its inverse (for undo).
     pub fn apply(&mut self, cmd: Command) -> Result<Command, DocError> {
         // An instance draws whatever it is a copy of, so a copy that
         // could reach itself would have nothing to draw. Only the
         // commands that can change what reaches what are worth the walk.
-        let structural = matches!(
-            cmd,
-            Command::AddNode { .. }
-                | Command::MoveNode { .. }
-                | Command::SetKind { .. }
-                | Command::RestoreSubtree { .. }
-                | Command::Batch(_)
-        );
+        let structural = Self::can_nest(&cmd);
         let unsettled = Self::unsettled_by(&cmd);
         // Where a *new* edge could have been made, which is the only
         // place a cycle can have appeared. Nothing that has been applied

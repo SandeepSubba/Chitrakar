@@ -41,6 +41,8 @@ pub enum ContainerError {
     BadStructure(chitrakar_doc::DocError),
     #[error("that file holds a number past what the editor can hold, so it is damaged")]
     PastSinglePrecision,
+    #[error("the list of its layers is not text the editor can read (UTF-8), so it is damaged, or was saved again by another program")]
+    NotText,
     #[error("that file numbers its layers past what the editor can count")]
     IdsTooLarge,
 }
@@ -851,7 +853,14 @@ fn load_within(bytes: &[u8], pictures_most: u64) -> Result<Opened, ContainerErro
     let mut manifest_json = String::new();
     zip.by_name(&named(MANIFEST_PATH))?
         .take(MANIFEST_MOST + 1)
-        .read_to_string(&mut manifest_json)?;
+        .read_to_string(&mut manifest_json)
+        .map_err(|e| {
+            if e.kind() == std::io::ErrorKind::InvalidData {
+                ContainerError::NotText
+            } else {
+                e.into()
+            }
+        })?;
     if manifest_json.len() as u64 > MANIFEST_MOST {
         return Err(ContainerError::Io(std::io::Error::other(
             "its manifest is past what any document's could be",

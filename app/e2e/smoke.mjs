@@ -18770,8 +18770,16 @@ assert(
   const anchorsBefore = await page.locator(".anchor").count();
   assert(anchorsBefore > 2, `the path shows its anchors (${anchorsBefore})`);
   // Midway between two of the drawn points, which is where a chord and
-  // the curve are furthest apart.
-  await page.mouse.dblclick(...at(200, 145));
+  // the curve are furthest apart — or beside it, where the stroke kept an
+  // anchor there: its width follows the hand's speed, so which it keeps does.
+  const kept = await page.locator(".anchor").evaluateAll((all) =>
+    all.map((a) => a.getBoundingClientRect()).map((r) => [r.x + r.width / 2, r.y + r.height / 2]),
+  );
+  const clear = ([x, y]) => Math.min(...kept.map(([a, c]) => Math.hypot(a - x, c - y)));
+  const spot = [0.5, 0.4, 0.6, 0.3, 0.7]
+    .map((t) => at(170 + 60 * t, 210 - 130 * t))
+    .reduce((best, p) => (clear(best) > 20 || clear(best) >= clear(p) ? best : p));
+  await page.mouse.dblclick(...spot);
   await page.waitForTimeout(400);
   assert(
     (await page.locator(".anchor").count()) === anchorsBefore + 1,
@@ -35652,6 +35660,125 @@ assert(
   await p.evaluate(() => document.querySelector("textarea.inline-text").setSelectionRange(5, 5));
   await p.keyboard.press("Shift+ArrowLeft");
   assert(JSON.stringify(await held()) === "[5,6]", `Shift and the left arrow pick leftward in Hebrew (${await held()})`);
+  await ctx.close();
+}
+
+// 9hi. In the desktop shell: the system's menu bar waits behind a window as
+// the page does, and its old rows are let go of; a file moved away is said and
+// not made again; and a document brought back asks before it writes over a file
+// changed since.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => (said.push(d.message()), d.accept()));
+  await p.addInitScript(() => {
+    const kept = JSON.parse(localStorage.getItem("test:fs") ?? "{}");
+    const shell = { fs: new Map(Object.entries(kept)), rows: new Map(), writes: 0, built: 0, save: [] };
+    window.__shell = shell;
+    const keep = () => localStorage.setItem("test:fs", JSON.stringify(Object.fromEntries(shell.fs)));
+    shell.put = (path, v) => (v === null ? shell.fs.delete(path) : shell.fs.set(path, v), keep());
+    let next = 1;
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+      transformCallback: () => next++,
+      unregisterCallback() {},
+      invoke: async (cmd, args, options) => {
+        switch (cmd) {
+          case "plugin:menu|new":
+            shell.rows.set(next, { id: args.options?.id, run: args.handler });
+            if (args.kind === "Menu") shell.built += 1;
+            return [next++, String(args.options?.id ?? next)];
+          case "plugin:menu|set_as_app_menu":
+            return null;
+          case "plugin:resources|close":
+            shell.rows.delete(args.rid);
+            return null;
+          case "plugin:event|listen":
+            return next++;
+          case "opened_files":
+            return [];
+          case "choose_to_save":
+            return shell.save.shift() ?? null;
+          case "stamp_of":
+            return shell.fs.has(args.path) ? String(shell.fs.get(args.path)) : null;
+          case "write_path":
+            shell.writes += 1;
+            shell.put(decodeURIComponent(options.headers.path), 1000 + shell.writes);
+            return null;
+          default:
+            return null;
+        }
+      },
+    };
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const draw = async (x) => {
+    await p.keyboard.press("r");
+    const b = await p.locator("#engine-page").boundingBox();
+    await p.mouse.move(b.x + x, b.y + 60);
+    await p.mouse.down();
+    await p.mouse.move(b.x + x + 50, b.y + 110, { steps: 4 });
+    await p.mouse.up();
+    await p.waitForTimeout(350);
+  };
+  const rows = () => p.evaluate(() => window.__shell.rows.size);
+  const choose = (id) =>
+    p.evaluate((id) => {
+      const row = [...window.__shell.rows.values()].find((r) => r.id === id);
+      row.run.onmessage(id);
+    }, id);
+  const layers = () => p.locator(".panel ul li .layer-name").count();
+  for (const x of [40, 120, 200]) await draw(x);
+  for (let i = 0; i < 3; i++) {
+    await p.keyboard.press("Control+a");
+    await p.waitForTimeout(200);
+    await p.keyboard.press("Escape");
+    await p.waitForTimeout(200);
+  }
+  const [live, built] = [await rows(), await p.evaluate(() => window.__shell.built)];
+  assert(built > 2 && live < 400, `one menu's rows are kept and no older ones (${live} after ${built} menus)`);
+  await p.keyboard.press("Control+Shift+e");
+  await p.waitForSelector(".modal-scrim");
+  await choose("undo");
+  await p.waitForTimeout(200);
+  assert((await layers()) === 3, "Undo in the system's menu bar waits behind a window");
+  await p.keyboard.press("Escape");
+  await p.waitForTimeout(200);
+  await choose("undo");
+  await p.waitForTimeout(300);
+  assert((await layers()) === 2, "and undoes once it is closed");
+
+  await p.evaluate(() => window.__shell.save.push("/home/me/card.chitra"));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(500);
+  await draw(300);
+  await p.evaluate(() => window.__shell.put("/home/me/card.chitra", null));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(500);
+  assert(
+    said.some((m) => m.includes("no longer where it was")) && (await p.evaluate(() => window.__shell.fs.size)) === 0,
+    `a file moved away is not made again in silence (${said})`,
+  );
+  await p.evaluate(() => window.__shell.save.push("/home/me/card 2.chitra"));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(500);
+  assert((await p.evaluate(() => [...window.__shell.fs.keys()].join())) === "/home/me/card 2.chitra", "and the next Save asks where");
+
+  await draw(380);
+  await p.waitForTimeout(2500);
+  await p.reload();
+  await p.waitForSelector("#engine-canvas");
+  await p.getByRole("button", { name: "Restore", exact: true }).click();
+  await p.waitForTimeout(900);
+  await p.evaluate(() => window.__shell.put("/home/me/card 2.chitra", 5));
+  await p.keyboard.press("Control+s");
+  await p.waitForTimeout(500);
+  const question = await p.locator(".modal.ask p").textContent().catch(() => "");
+  assert(/has been changed by another program/.test(question), `brought back, it asks before it writes over another's work (${question})`);
   await ctx.close();
 }
 

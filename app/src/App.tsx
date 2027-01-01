@@ -712,9 +712,10 @@ function sayPartsGone(names: string[]) {
 /** What is kept beside the draft, so a restored document comes back as
  * what it was and not only as its layers: `name`, what it was called;
  * `path`, the file it had in the desktop shell, so Save writes back to
- * it; `saved`, whether that file already held it. Written with the draft
+ * it; `stamp`, what that file was when last read or written; `saved`,
+ * whether it already held the document. Written with the draft
  * in the same step. */
-type DraftNotes = { name: string; path: string; saved: boolean; pen: string; file: KeptFile | null };
+type DraftNotes = { name: string; path: string; saved: boolean; pen: string; file: KeptFile | null; stamp: string | null };
 /** The file a browser lets the document be written back to, and what it was
  * when it was last read or written. */
 type KeptFile = { handle: FileHandle; stamp: string | null };
@@ -735,7 +736,7 @@ let [TAB_NAME, tabWasHere] = ((): [string, boolean] => {
   return [fresh, false];
 })();
 /** A slot's records, beside its parts. */
-const SLOT_KEYS = ["current", "parts", "pending", "name", "path", "saved", "owner", "pen", "file"];
+const SLOT_KEYS = ["current", "parts", "pending", "name", "path", "saved", "owner", "pen", "file", "stamp"];
 /** Where a tab asks for its own draft back from one that is offering it. */
 const draftTalk: BroadcastChannel | null =
   typeof BroadcastChannel !== "undefined" ? new BroadcastChannel("chitrakar:draft-tabs") : null;
@@ -775,6 +776,7 @@ function noteRecords(notes: DraftNotes): [string, unknown][] {
     [slotKey(draftSlot, "saved"), notes.saved ? "yes" : "no"],
     [slotKey(draftSlot, "pen"), notes.pen],
     [slotKey(draftSlot, "file"), notes.file],
+    [slotKey(draftSlot, "stamp"), notes.stamp ?? ""],
     [slotKey(draftSlot, "owner"), TAB_NAME],
   ];
 }
@@ -1228,6 +1230,7 @@ type Draft = {
   /** The path half drawn with the Pen, as it was written down. */
   pen: PenDrawn | null;
   file: KeptFile | null;
+  stamp: string | null;
 };
 /** A path half drawn: its anchors, their handles, and the path it carries
  * on, if it is one already. In no document till it is done, a cut-out traced
@@ -1248,9 +1251,9 @@ function penSaid(said: unknown): PenDrawn | null {
 async function getDraft(slot: number): Promise<Draft | null> {
   const db = await draftDb();
   if (!db) return null;
-  const [bytes, parts, name, path, saved, owner, pen, file] = await draftRead<unknown>(
+  const [bytes, parts, name, path, saved, owner, pen, file, stamp] = await draftRead<unknown>(
     db,
-    ["current", "parts", "name", "path", "saved", "owner", "pen", "file"].map((k) => slotKey(slot, k)),
+    ["current", "parts", "name", "path", "saved", "owner", "pen", "file", "stamp"].map((k) => slotKey(slot, k)),
   );
   const whole = await wholeRecord(db, slotKey(slot, "current"), bytes);
   if (!whole || whole.length === 0) return null;
@@ -1275,6 +1278,7 @@ async function getDraft(slot: number): Promise<Draft | null> {
     owner: typeof owner === "string" && owner ? owner : null,
     pen: penSaid(pen),
     file: file && typeof file === "object" && "handle" in file ? (file as KeptFile) : null,
+    stamp: typeof stamp === "string" && stamp ? stamp : null,
   };
 }
 /** The first draft no open tab is keeping: this tab's own slot first
@@ -5656,7 +5660,7 @@ export function App() {
     }
     const wait = fresh ? 0 : Math.max(0, Math.min(1500, draftWaiting.current + 10_000 - now));
     let done = false;
-    const notes: DraftNotes = { name: docName, path: docPath ?? "", saved: !unsaved, pen: penNow(), file: docFile.current };
+    const notes: DraftNotes = { name: docName, path: docPath ?? "", saved: !unsaved, pen: penNow(), file: docFile.current, stamp: docPath ? (fileStamp.current.get(docPath) ?? null) : null };
     // `again`: as the page is left, even if a draft of this edit has
     // begun — begun at once for a new picture, it was cut off by the
     // leaving, and the page went with nothing of the edit kept.
@@ -20663,7 +20667,7 @@ export function App() {
   /** The documents that have been written to a file, whose name is theirs. */
   const savedOnce = useRef(new WeakSet<WasmSession>());
   /** The document's file as it was when it was opened or last saved here. */
-  const fileStamp = useRef<{ path: string; stamp: string | null } | null>(null);
+  const fileStamp = useRef(new Map<string, string | null>());
   /** Save the document, to `path` or, with none, to wherever the save
    * panel says. Only the desktop shell has paths. */
   const saveToPath = async (path: string | null) => {
@@ -20680,11 +20684,21 @@ export function App() {
       if (!target) return;
       // Written by something else since — another window, a folder kept in
       // step with another computer — it is not written over unasked.
-      if (path && fileStamp.current?.path === path && fileStamp.current.stamp !== null) {
+      const was = path ? fileStamp.current.get(path) : null;
+      if (path && was) {
         const now = await stampOf(path);
+        // Moved, renamed or deleted while it was open here: written all the
+        // same, a second file came up where the first had been.
+        if (now === null) {
+          fileStamp.current.delete(path);
+          if (session === liveSession.current) setDocPath(null);
+          alert(
+            `Not saved: ${baseName(path)} is no longer where it was. It has been moved, renamed or deleted. Press Save again to choose where to keep this one.`,
+          );
+          return;
+        }
         if (
-          now !== null &&
-          now !== fileStamp.current.stamp &&
+          now !== was &&
           !(await ask(
             `${baseName(path)} has been changed by another program, or in another window, since it was opened here. Save over it? (Save as keeps both.)`,
           ))
@@ -20700,7 +20714,7 @@ export function App() {
       // yet saved was taken for saved.
       if (session !== liveSession.current) return;
       setDocPath(target);
-      fileStamp.current = { path: target, stamp };
+      fileStamp.current.set(target, stamp);
       // A name chosen in the panel is the document's name from now on.
       // Saving back to the file it already has leaves alone whatever
       // has been typed in the bar since.
@@ -20966,6 +20980,45 @@ export function App() {
     } catch (err) {
       sheets.forEach((s) => URL.revokeObjectURL(s.url));
       alert(`Print: ${said(err)}`);
+      return;
+    }
+    // A Mac's web view prints the window's own page and no frame's: the sheets
+    // are laid in it, seen by the printer alone, and the editor is not.
+    if (isTauri() && /Mac/.test(navigator.platform)) {
+      document.querySelector(".print-sheets")?.remove();
+      const all = document.createElement("div");
+      all.className = "print-sheets";
+      all.setAttribute("aria-hidden", "true");
+      const how = document.createElement("style");
+      how.media = "print";
+      how.textContent = `@page{size:${sheets[0].w} ${sheets[0].h};margin:0}html,body{margin:0!important;height:auto!important;overflow:visible!important;background:#fff!important}body>:not(.print-sheets){display:none!important}.print-sheets{display:block!important}.print-sheets img{display:block;max-width:100vw;max-height:99.9vh;object-fit:contain}.print-sheets img+img{break-before:page}`;
+      all.append(
+        how,
+        ...sheets.map(({ url, w }) => {
+          const img = document.createElement("img");
+          [img.src, img.alt, img.style.width] = [url, "", w];
+          return img;
+        }),
+      );
+      document.body.append(all);
+      const over = () => {
+        all.remove();
+        sheets.forEach((s) => URL.revokeObjectURL(s.url));
+      };
+      Promise.all([...all.querySelectorAll("img")].map((p) => p.decode())).then(
+        // (Replaced there by the shell with a call to the system's own panel,
+        // which may refuse; nothing says when it is over, so they stay till the
+        // next is printed.)
+        () =>
+          Promise.resolve(window.print() as unknown).catch((err) => {
+            over();
+            alert(`Print: ${said(err)}`);
+          }),
+        () => {
+          over();
+          alert("Print: the picture of the page could not be read back.");
+        },
+      );
       return;
     }
     const frame = document.createElement("iframe");
@@ -21445,7 +21498,7 @@ export function App() {
     const opened = await openRead(bytes, baseName(path), still);
     if (opened) {
       setDocPath(path);
-      fileStamp.current = { path, stamp };
+      fileStamp.current.set(path, stamp);
       remember(path);
     }
     return opened;
@@ -22879,6 +22932,8 @@ export function App() {
     // save — it is a draft because it was not written down,
     // and coming back must not make it look as if it had been.
     setDocPath(draft.path);
+    // (As it was when the draft was kept: changed since, Save asks.)
+    if (draft.path) fileStamp.current.set(draft.path, draft.stamp);
     docFile.current = draft.file;
     if (!draft.saved) setSavedAt(-1);
     // And the path half drawn goes on from where it was.
@@ -22896,7 +22951,7 @@ export function App() {
     // lost the whole document.
     if (draft.slot !== draftSlot) {
       const restored = liveSession.current;
-      const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved, pen: draft.pen ? JSON.stringify(draft.pen) : "", file: draft.file };
+      const notes: DraftNotes = { name: draft.name ?? "", path: draft.path ?? "", saved: !!draft.saved, pen: draft.pen ? JSON.stringify(draft.pen) : "", file: draft.file, stamp: draft.stamp };
       void (async () => {
         await (slotReady.current ?? Promise.resolve(0));
         // Not over a draft this tab is still offering from its
@@ -23602,6 +23657,8 @@ export function App() {
       // this, the close box threw work away without a word.
       keep(
         await getCurrentWindow().onCloseRequested(async (e) => {
+          // (Pressed twice, it is asked once.)
+          if (asking()) return e.preventDefault();
           // (And what no document holds yet: the develop window's settings,
           // and raws being developed or exported. A browser asks about them
           // through beforeunload; the window closed and took them.)
@@ -23610,7 +23667,7 @@ export function App() {
             : developingRef.current
               ? "A raw photograph is open in the develop window. Closing the window leaves its settings behind."
               : workUnderWay()
-                ? "Photographs are still being developed. Closing the window stops that before it is done."
+                ? "Files are still being written, or photographs developed. Closing the window stops that before it is done."
                 : null;
           if (why !== null && !(await ask(why))) e.preventDefault();
         }),
@@ -24835,7 +24892,9 @@ export function App() {
       (id) => {
         // The system's menu bar is over every window of ours: a question
         // is answered first, as the page under it waits.
-        if (asking()) return;
+        // So does a window of the editor's own: Undo chosen over the develop
+        // window took back the last layer drawn behind it.
+        if (asking() || document.querySelector(".modal-scrim, .sheet-scrim")) return;
         for (const m of menusRef.current) {
           const row = findEntry(m.entries, id);
           if (row) {

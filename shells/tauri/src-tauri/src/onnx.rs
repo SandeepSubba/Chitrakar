@@ -36,7 +36,8 @@ pub fn model_path() -> Option<PathBuf> {
         let p = PathBuf::from(p);
         return p.is_file().then_some(p);
     }
-    let home = std::env::var_os("HOME")?;
+    // (Windows has no HOME of its own.)
+    let home = std::env::var_os("HOME").or_else(|| std::env::var_os("USERPROFILE"))?;
     let p = PathBuf::from(home)
         .join(".cache")
         .join("chitrakar")

@@ -57,6 +57,10 @@ const loose = { matchCase: false, wholeWord: false };
   check(matchesIn("İstanbul ISPARTA", "istanbul", loose).length === 1 && matchesIn("İstanbul ISPARTA", "ısparta", loose).length === 1, "Turkish letters in either case");
   check(matchesIn("İstanbul", "istanbul", { matchCase: true, wholeWord: false }).length === 0, "but not where case counts");
   check(matchesIn("각 가", "가", loose).length === 1, "a Korean syllable is whole");
+  check(
+    matchesIn("Vi\u00ea\u0323t", "Vi\u1ec7t", loose).length === 1 && matchesIn("Vi\u1ec7t", "Vi\u00ea\u0323t", loose).length === 1,
+    "Vietnamese typed on Windows' own keyboard, either way",
+  );
   check(matchesIn("cafe\u0301 cafe", "cafe", { matchCase: false, wholeWord: true }).length === 1, "and so is an accent typed on its own");
 }
 

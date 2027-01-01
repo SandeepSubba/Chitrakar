@@ -94,15 +94,40 @@ export const onMobile = () => {
   return /android|iphone|ipad|ipod/i.test(ua) || (/macintosh/i.test(ua) && navigator.maxTouchPoints > 1);
 };
 
-export async function setNativeMenu(
+export function setNativeMenu(
   menus: MenuSpec[],
   dispatch: (id: string) => void,
   appName: string,
 ): Promise<void> {
+  // One at a time, and of several asked for while one is made only the last:
+  // made side by side, an older one could come up over the newer.
+  const mine = ++asked;
+  const next = making.then(() => (mine === asked ? make(menus, dispatch, appName) : undefined));
+  making = next.catch(() => {});
+  return next;
+}
+let asked = 0;
+let making: Promise<void> = Promise.resolve();
+/** The rows of the menu that is up. The shell keeps each until it is told to
+ * let go: some three hundred more at every row greyed, and on Windows sixty
+ * menus of the ten thousand a program may have. */
+let up: { close(): Promise<void> }[] = [];
+
+async function make(menus: MenuSpec[], dispatch: (id: string) => void, appName: string): Promise<void> {
   if (onMobile()) throw new Error("no system menu bar on a phone or a tablet");
-  const { Menu, MenuItem, PredefinedMenuItem, Submenu } = await import(
-    "@tauri-apps/api/menu"
-  );
+  const api = await import("@tauri-apps/api/menu");
+  const made: { close(): Promise<void> }[] = [];
+  const kept = async <T extends { close(): Promise<void> }>(row: Promise<T>): Promise<T> => {
+    const it = await row;
+    made.push(it);
+    return it;
+  };
+  const MenuItem = { new: (o: Parameters<typeof api.MenuItem.new>[0]) => kept(api.MenuItem.new(o)) };
+  const PredefinedMenuItem = {
+    new: (o: Parameters<typeof api.PredefinedMenuItem.new>[0]) => kept(api.PredefinedMenuItem.new(o)),
+  };
+  const Submenu = { new: (o: Parameters<typeof api.Submenu.new>[0]) => kept(api.Submenu.new(o)) };
+  const mac = /Mac/.test(navigator.platform);
 
   // One "&" is a menu's own mark, for the letter after it, and is taken
   // off: "Black & white" read "Black  white".
@@ -115,8 +140,9 @@ export async function setNativeMenu(
   const app = await Submenu.new({
     text: appName,
     items: await Promise.all([
-      PredefinedMenuItem.new({ item: { About: null } }),
-      sep(),
+      // (What is a Mac's alone is only there: on Windows most did nothing, and
+      // Hide hid the window with no way to have it back.)
+      ...(mac ? [PredefinedMenuItem.new({ item: { About: null } }), sep()] : []),
       // A Mac looks for its settings here and nowhere else. It is the
       // same row the in-window View menu carries, dispatched by the
       // same id, so there is one handler and not two.
@@ -126,12 +152,16 @@ export async function setNativeMenu(
         action: () => dispatch("prefs"),
       }),
       sep(),
-      PredefinedMenuItem.new({ item: "Services" }),
-      sep(),
-      PredefinedMenuItem.new({ item: "Hide" }),
-      PredefinedMenuItem.new({ item: "HideOthers" }),
-      PredefinedMenuItem.new({ item: "ShowAll" }),
-      sep(),
+      ...(mac
+        ? [
+            PredefinedMenuItem.new({ item: "Services" }),
+            sep(),
+            PredefinedMenuItem.new({ item: "Hide" }),
+            PredefinedMenuItem.new({ item: "HideOthers" }),
+            PredefinedMenuItem.new({ item: "ShowAll" }),
+            sep(),
+          ]
+        : []),
       // The window asked to close, as its own button asks it, and not the
       // system's own Quit: that ended the app where it stood, and work not
       // yet saved went with it unasked.
@@ -170,7 +200,7 @@ export async function setNativeMenu(
   // own rows for them: without these none of the four did anything in a box,
   // and no paste ever reached the page, a picture from another program
   // included. In a row of their own, since the ones above act on layers.
-  const inText = /Mac/.test(navigator.platform)
+  const inText = mac
     ? [
         await sep(),
         await Submenu.new({
@@ -199,6 +229,9 @@ export async function setNativeMenu(
     ]),
   });
 
-  const menu = await Menu.new({ items: [app, ...submenus, windowMenu] });
-  await menu.setAsAppMenu();
+  const menu = await kept(api.Menu.new({ items: [app, ...submenus, windowMenu] }));
+  const before = await menu.setAsAppMenu();
+  const old = before ? [...up, before] : up;
+  up = made;
+  await Promise.all(old.map((row) => row.close().catch(() => {})));
 }

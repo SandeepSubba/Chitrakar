@@ -1924,7 +1924,9 @@ impl Page {
         let base = self.doc.node(children[i])?;
         if !matches!(base.kind, NodeKind::Raster(_))
             || !base.visible
-            || base.opacity <= 0.0
+            // (Half clear, what was healed would be laid on it whole.)
+            || base.opacity < 1.0
+            || base.blend != BlendMode::Normal
             || !self.is_live(children[i])?
         {
             return Ok(false);

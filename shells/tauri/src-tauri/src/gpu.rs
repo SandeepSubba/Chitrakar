@@ -23,7 +23,15 @@ pub struct Gpu(Mutex<Option<Option<Presenter>>>);
 impl Gpu {
     fn with<R>(&self, f: impl FnOnce(&mut Presenter) -> R) -> Option<R> {
         let mut held = self.0.lock().ok()?;
-        held.get_or_insert_with(Presenter::new).as_mut().map(f)
+        let presenter = held.get_or_insert_with(Presenter::new).as_mut()?;
+        // A card reset or unplugged panics where it is read, and a command
+        // that panics answers nothing at all: the page waited for its frame
+        // for good. It is not asked again.
+        let done = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| f(presenter)));
+        if done.is_err() {
+            *held = Some(None);
+        }
+        done.ok()
     }
 }
 

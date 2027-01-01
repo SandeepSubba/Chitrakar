@@ -30,6 +30,17 @@ async function call<T>(
   return invoke<T>(cmd, args, options);
 }
 
+/** How long a frame may take, its first above all, before the card is taken
+ * for lost: one that never answered held the page as it was for good. */
+const LONGEST = 30_000;
+
+function inTime<T>(work: Promise<T>): Promise<T> {
+  return new Promise((done, fail) => {
+    const late = setTimeout(() => fail(new Error("no answer")), LONGEST);
+    work.then(done, fail).finally(() => clearTimeout(late));
+  });
+}
+
 export class GpuFrames {
   /** What the adapter calls itself; `null` once asked and refused, and
    * `undefined` until then. */
@@ -84,7 +95,7 @@ export class GpuFrames {
       }
       const json = session.document_json();
       if (json !== this.sent) {
-        const wants = await call<Wants>("gpu_sync", { manifest: json });
+        const wants = await inTime(call<Wants>("gpu_sync", { manifest: json }));
         for (const id of wants.resources) {
           const size = session.resource_size(id);
           if (size.length !== 2) continue;
@@ -99,7 +110,7 @@ export class GpuFrames {
         }
         this.sent = json;
       }
-      const reply = await call<ArrayBuffer>("gpu_frame", { ...view });
+      const reply = await inTime(call<ArrayBuffer>("gpu_frame", { ...view }));
       const bytes = new Uint8ClampedArray(reply);
       if (bytes.length === view.width * view.height * 4) {
         this.paint(bytes, view.width, view.height);
@@ -111,6 +122,8 @@ export class GpuFrames {
       // asked again next time with the whole document.
       console.warn("graphics card frame:", err);
       this.sent = "";
+      // (Lost for this visit: each frame asked of it would wait as long.)
+      if (err instanceof Error && err.message === "no answer") this.adapter = null;
       fallback();
     } finally {
       this.busy = false;

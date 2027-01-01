@@ -2433,6 +2433,51 @@ impl ParagraphWay {
     }
 }
 
+/// The same of the paragraph a line stands in, kept for the next line of it: a
+/// block of forty thousand words read its one paragraph anew for each of its
+/// thirteen thousand lines.
+fn way_of(spec: &TextSpec, at: usize, line: &str) -> ParagraphWay {
+    thread_local! {
+        static LAST: std::cell::RefCell<Option<(String, ParagraphWay)>> =
+            const { std::cell::RefCell::new(None) };
+    }
+    // (While the block is laid out it is the same one, and not read again even
+    // to see that it is.)
+    let own = spec.text.get(at..at + line.len()) == Some(line);
+    let of_block = |h: &Option<Held>| h.as_ref().is_some_and(|h| h.0 == which_block(spec));
+    let known = HELD.with_borrow(|h| match h {
+        Some(Held(_, _, Some((of, way)))) if own && of_block(h) && of.contains(&at) => Some(*way),
+        _ => None,
+    });
+    if let Some(way) = known {
+        return way;
+    }
+    let paragraph = paragraph_of(spec, at, line);
+    let way = if paragraph.len() < 1000 {
+        ParagraphWay::of(paragraph)
+    } else {
+        LAST.with_borrow_mut(|last| match last {
+            Some((text, way)) if text == paragraph => *way,
+            _ => {
+                let way = ParagraphWay::of(paragraph);
+                *last = Some((paragraph.to_owned(), way));
+                way
+            }
+        })
+    };
+    if own {
+        HELD.with_borrow_mut(|h| {
+            if of_block(h) {
+                let from = paragraph.as_ptr() as usize - spec.text.as_ptr() as usize;
+                if let Some(h) = h {
+                    h.2 = Some((from..=from + paragraph.len(), way));
+                }
+            }
+        });
+    }
+    way
+}
+
 fn shape_line_in(
     line: &str,
     at: usize,
@@ -2618,9 +2663,7 @@ fn paragraph_of<'a>(spec: &'a TextSpec, at: usize, line: &'a str) -> &'a str {
 
 /// Whether the paragraph a line belongs to reads right to left.
 fn paragraph_reads_leftward(spec: &TextSpec, at: usize, line: &str) -> bool {
-    let paragraph = paragraph_of(spec, at, line);
-    paragraph.chars().any(reads_leftward)
-        && unicode_bidi::get_base_direction(paragraph) == unicode_bidi::Direction::Rtl
+    way_of(spec, at, line).rtl
 }
 
 /// The line's pieces in the order they stand on the page, left to
@@ -2643,7 +2686,7 @@ fn in_reading_order_in(
     way: Option<ParagraphWay>,
 ) -> Vec<(usize, usize, Option<usize>, bool)> {
     let pieces = pieces_in(spec, at, line.len());
-    let way = way.unwrap_or_else(|| ParagraphWay::of(paragraph_of(spec, at, line)));
+    let way = way.unwrap_or_else(|| way_of(spec, at, line));
     // Arabic-Indic digits are ordered by the bidi rules too, though they
     // read rightward: groups of them with spaces between run leftward as
     // a whole, as a browser sets them (the SVG did, the PNG did not).
@@ -2720,10 +2763,17 @@ fn pieces_in(spec: &TextSpec, at: usize, len: usize) -> Vec<(usize, usize, Optio
 
 type Pieces = std::rc::Rc<Vec<(usize, usize, Option<usize>)>>;
 
+/// The block being laid out (`which_block`), its pieces, and the last paragraph
+/// of it asked about: where it is, and which way it reads.
+struct Held(
+    [usize; 4],
+    Pieces,
+    Option<(std::ops::RangeInclusive<usize>, ParagraphWay)>,
+);
+
 thread_local! {
     /// The pieces of the block being laid out, and which that is.
-    static HELD: std::cell::RefCell<Option<([usize; 4], Pieces)>> =
-        const { std::cell::RefCell::new(None) };
+    static HELD: std::cell::RefCell<Option<Held>> = const { std::cell::RefCell::new(None) };
 }
 
 /// Which block a spec is, by where its text and its runs lie.
@@ -2742,14 +2792,14 @@ fn which_block(spec: &TextSpec) -> [usize; 4] {
 /// word, ten thousand words with two thousand of them bold took four seconds
 /// a key.
 struct HeldPieces<'a> {
-    before: Option<([usize; 4], Pieces)>,
+    before: Option<Held>,
     _spec: std::marker::PhantomData<&'a TextSpec>,
 }
 
 fn hold_pieces(spec: &TextSpec) -> HeldPieces<'_> {
     let pieces = block_pieces(spec);
     HeldPieces {
-        before: HELD.with(|h| h.replace(Some((which_block(spec), pieces)))),
+        before: HELD.with(|h| h.replace(Some(Held(which_block(spec), pieces, None)))),
         _spec: std::marker::PhantomData,
     }
 }
@@ -2773,8 +2823,8 @@ fn block_pieces(spec: &TextSpec) -> Pieces {
     let held = HELD.with(|h| {
         let h = h.borrow();
         h.as_ref()
-            .filter(|(of, _)| *of == which_block(spec))
-            .map(|(_, pieces)| pieces.clone())
+            .filter(|Held(of, ..)| *of == which_block(spec))
+            .map(|Held(_, pieces, _)| pieces.clone())
     });
     if let Some(pieces) = held {
         return pieces;
@@ -3270,11 +3320,7 @@ fn line_start(spec: &TextSpec, l: &Layout, line_no: usize) -> f32 {
             // right, where it was left on the left.
             chitrakar_doc::TextAlign::Justify => {
                 let (line, at) = &l.lines[line_no];
-                let leftward = matches!(
-                    unicode_bidi::get_base_direction(paragraph_of(spec, *at, line)),
-                    unicode_bidi::Direction::Rtl
-                );
-                if leftward {
+                if paragraph_reads_leftward(spec, *at, line) {
                     // Of a line spread, what is left of the block past the
                     // width it was spread to: a word too long makes the block
                     // wider than that, and the lines end where it does.
@@ -3512,6 +3558,7 @@ fn decoration_bands(spec: &TextSpec, l: &Layout, scale: f32) -> Vec<([f32; 4], O
             / fonts.font.height_unscaled()
     };
     let mut bands = Vec::new();
+    let _held = hold_pieces(spec);
     for line_no in 0..l.lines.len() {
         if l.widths[line_no] <= 0.0 {
             continue;
@@ -4314,6 +4361,7 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
             );
         }
     } else {
+        let _held = hold_pieces(spec);
         for (line_no, (line, _)) in l.lines.iter().enumerate() {
             let baseline = l.tops[line_no] + l.ascents[line_no];
             let (shaped, start, _) = set_line(spec, &l, line_no, 1.0);
@@ -4425,6 +4473,7 @@ pub fn caret_lines(spec: &TextSpec) -> Vec<f32> {
         counted = at;
         units
     };
+    let _held = hold_pieces(spec);
     for (line_no, (line, at)) in l.lines.iter().enumerate() {
         // With the space it was broken at, which the line leaves out.
         let next = match l.lines.get(line_no + 1) {
@@ -5859,6 +5908,7 @@ pub fn rasterize_on_grid(spec: &TextSpec, scale: f32, phase: [f32; 2]) -> TextRa
         }
     };
 
+    let _held = hold_pieces(spec);
     for line_no in 0..l.lines.len() {
         let baseline = l.tops[line_no] + l.ascents[line_no] + phase[1] + pad;
         // Alignment is within the block's own width, which is the widest
