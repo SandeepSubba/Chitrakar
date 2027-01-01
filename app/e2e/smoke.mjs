@@ -33376,7 +33376,12 @@ assert(
       },
       [r.x + x * s, r.y + y * s],
     );
-  assert((await seen(250, 200))[0] < 40 && (await seen(470, 200))[0] < 40, "a spot on each");
+  // (Waited for: read a fifth of a second after the last was placed, a busy
+  // machine had not drawn it yet.)
+  const spots = async () => [(await seen(250, 200))[0], (await seen(470, 200))[0]];
+  for (let i = 0; i < 40 && (await spots()).some((v) => v >= 40); i++) await page.waitForTimeout(200);
+  const stood = [await spots(), await X.inputValue(), await Y.inputValue(), Object.values(r), Object.values((await page.locator("#engine-page").boundingBox()) ?? {})];
+  assert(stood[0].every((v) => v < 40), `a spot on each (${JSON.stringify(stood)})`);
   await pickTool("Heal");
   for (const x of [250, 470]) {
     await page.mouse.click(r.x + x * s, r.y + 200 * s);
