@@ -10,6 +10,7 @@ pub mod cube;
 pub mod develop;
 pub mod exif;
 pub mod fringe;
+pub mod inks;
 pub mod lensfun;
 pub mod opcodes;
 pub mod pdf;
@@ -76,6 +77,9 @@ pub struct SourceImage {
     pub width: u32,
     pub height: u32,
     pub rgba8: Vec<u8>,
+    /// The inks it is made of, where the file is in ink and says for which
+    /// press (`inks`).
+    pub inks: Option<inks::Inks>,
 }
 
 impl SourceImage {
@@ -314,11 +318,17 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
     .unwrap_or(image::metadata::Orientation::NoTransforms);
     if let Some(read) = jpeg_in_scans(bytes)? {
         let rgba8 = in_scans_as_srgb(&read, icc.as_deref());
+        let press = icc
+            .filter(|icc| read.inks && chitrakar_color::cms::CmykCms::new(icc.as_slice()).is_ok());
         return Ok(upright(
             SourceImage {
                 width: read.width,
                 height: read.height,
                 rgba8,
+                inks: press.map(|icc| inks::Inks {
+                    cmyk: read.pixels,
+                    icc,
+                }),
             },
             orientation,
         ));
@@ -350,14 +360,16 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             }
         }
     }
+    let mut own = None;
     if let Some(icc) = icc {
         // A CMYK JPEG with the press profile it was separated for is read
         // again for its inks and taken through that profile: the decoder
         // above has already made RGB of them the plain way, which a
         // profile for RGB cannot correct (a red ink came in as pure red,
         // not the red the press prints).
-        if let Some(inked) = cmyk_jpeg(bytes, &icc) {
-            rgba8 = inked;
+        if let Some((shown, cmyk)) = cmyk_jpeg(bytes, &icc) {
+            rgba8 = shown;
+            own = Some(inks::Inks { cmyk, icc });
         } else if !jpeg_holds_inks(bytes) {
             // Best effort: an unparseable or non-RGB profile leaves pixels as-is.
             chitrakar_color::cms::normalize_rgba8_to_srgb(&icc, &mut rgba8);
@@ -374,6 +386,7 @@ pub fn decode(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             width,
             height,
             rgba8,
+            inks: own,
         },
         orientation,
     ))
@@ -559,7 +572,8 @@ fn jpeg_holds_inks(bytes: &[u8]) -> bool {
         )
 }
 
-fn cmyk_jpeg(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
+/// And the inks themselves beside, no ink 0 and full ink 255.
+fn cmyk_jpeg(bytes: &[u8], icc: &[u8]) -> Option<(Vec<u8>, Vec<u8>)> {
     use zune_core::{bytestream::ZCursor, colorspace::ColorSpace, options::DecoderOptions};
     if !bytes.starts_with(&[0xff, 0xd8, 0xff]) {
         return None;
@@ -588,6 +602,7 @@ fn cmyk_jpeg(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
     }
     let srgb = |v: f32| (chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round() as u8;
     let mut out = vec![0u8; pixels * 4];
+    let mut inks = vec![0u8; pixels * 4];
     for (i, p) in raw.as_chunks::<4>().0.iter().enumerate() {
         // Each ink from 0 to 1. Stored inverted, as every reader takes
         // them (a YCCK's colour, once it is RGB again, is the inks the
@@ -606,8 +621,9 @@ fn cmyk_jpeg(bytes: &[u8], icc: &[u8]) -> Option<Vec<u8>> {
         let k = 1.0 - p[3] as f32 / 255.0;
         let w = cms.to_working(c, m, y, k, 1.0);
         out[i * 4..i * 4 + 4].copy_from_slice(&[srgb(w.r), srgb(w.g), srgb(w.b), 255]);
+        inks[i * 4..i * 4 + 4].copy_from_slice(&[c, m, y, k].map(|v| (v * 255.0).round() as u8));
     }
-    Some(out)
+    Some((out, inks))
 }
 
 /// A decoded picture turned the way its file says it is seen.
@@ -618,16 +634,27 @@ pub(crate) fn upright(img: SourceImage, orientation: image::metadata::Orientatio
     {
         return img;
     }
-    let Some(buffer) = image::RgbaImage::from_raw(img.width, img.height, img.rgba8) else {
+    let turn = |bytes: Vec<u8>| {
+        let buffer = image::RgbaImage::from_raw(img.width, img.height, bytes)?;
+        let mut turned = image::DynamicImage::ImageRgba8(buffer);
+        turned.apply_orientation(orientation);
+        Some(turned.into_rgba8())
+    };
+    // (Four bytes a pixel like the colours, and turned like them.)
+    let inks = img.inks.and_then(|i| {
+        Some(inks::Inks {
+            cmyk: turn(i.cmyk)?.into_raw(),
+            icc: i.icc,
+        })
+    });
+    let Some(turned) = turn(img.rgba8) else {
         unreachable!("the length was checked above");
     };
-    let mut turned = image::DynamicImage::ImageRgba8(buffer);
-    turned.apply_orientation(orientation);
-    let turned = turned.into_rgba8();
     SourceImage {
         width: turned.width(),
         height: turned.height(),
         rgba8: turned.into_raw(),
+        inks,
     }
 }
 
@@ -807,6 +834,7 @@ pub fn small_of(png: &[u8]) -> Option<chitrakar_doc::Resource> {
         height: img.height,
         rgba8: std::sync::Arc::new(img.rgba8),
         capture: None,
+        inks: None,
     }))
 }
 
@@ -1549,6 +1577,7 @@ mod tests {
             width,
             height,
             rgba8,
+            inks: None,
         }
     }
 

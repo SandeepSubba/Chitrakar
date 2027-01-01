@@ -41,6 +41,7 @@ threads = ["dep:wasm-bindgen-rayon"]
 chitrakar-doc = { workspace = true, features = ["fixture"] }
 image-webp = "0.2"
 tiff = "0.9"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 # The PDF reader is its own module; the tests draw a page with it and
 # hand the pixels over, as the page does.
 chitrakar-pdf-in.workspace = true

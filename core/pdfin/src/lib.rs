@@ -1822,6 +1822,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::Arrow,
                     miter: None,
+                    gradient: None,
                 });
             }
             doc.apply(Command::AddNode {
@@ -2355,5 +2356,57 @@ mod tests {
             }
         }
         assert!(worst.is_empty(), "{}", worst.join("\n"));
+    }
+
+    /// A line painted with a gradient is on paper as on the page: round shapes
+    /// and boxes with it inside, across and outside, rules with no height,
+    /// dashes, tapers, one that fades away.
+    #[test]
+    fn a_lines_gradient_is_the_pages_in_a_pdf() {
+        let doc = chitrakar_doc::fixture::ramped_lines();
+        let surface = chitrakar_render::render(&doc).unwrap();
+        let ours: Vec<[i32; 3]> = surface.pixels.iter().map(|p| on_paper(*p)).collect();
+        let flat = |rgba: &[u8]| -> Vec<[i32; 3]> {
+            rgba.chunks_exact(4)
+                .map(|p| {
+                    let a = i32::from(p[3]);
+                    [0, 1, 2].map(|k| (i32::from(p[k]) * a + 255 * (255 - a)) / 255)
+                })
+                .collect()
+        };
+        let pdf = chitrakar_codecs::export_pdf_document(&doc).unwrap();
+        assert!(
+            !pdf.windows(15).any(|w| w == b"/Subtype /Image"),
+            "as a shading, not a picture"
+        );
+        let page = render_pdf_page(&pdf, 0, 72.0).unwrap();
+        for (what, file) in [("PDF", flat(&page.rgba8))] {
+            let mut worst = vec![(0.0f32, 0usize); 36];
+            for (i, row) in (0..6).map(|i| (i, i * 80)) {
+                for j in 0..6 {
+                    let (mut sum, mut most) = (0.0f32, 0usize);
+                    for y in row..row + 80 {
+                        for x in j * 80..j * 80 + 80 {
+                            let k = y * 480 + x;
+                            let off = (0..3)
+                                .map(|q| (ours[k][q] - file[k][q]).abs())
+                                .max()
+                                .unwrap();
+                            sum += off as f32;
+                            most += usize::from(off > 48);
+                        }
+                    }
+                    worst[i * 6 + j] = (sum / 6400.0, most);
+                }
+            }
+            for (k, (mean, most)) in worst.iter().enumerate() {
+                assert!(
+                    *mean < 3.0 && *most < 130,
+                    "{what}: shape {}, line {}: {mean} on the whole, {most} far off",
+                    k / 6,
+                    k % 6
+                );
+            }
+        }
     }
 }

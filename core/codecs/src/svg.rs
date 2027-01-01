@@ -841,6 +841,20 @@ fn write_node(
                 // A polygon is written as the path through its corners.
                 let as_path = shape.as_path();
                 let shape = as_path.as_ref().unwrap_or(shape);
+                // A line painted with a gradient goes as what it covers, of the
+                // shape as a path, as one whose width varies does.
+                let ramped = stroke
+                    .as_ref()
+                    .and_then(|s| crate::strokes::ramped(shape, s));
+                let sided = ramped.as_ref().and_then(|r| {
+                    stroke.as_ref().map(|s| chitrakar_doc::Stroke {
+                        align: Some(r.side),
+                        dash: Vec::new(),
+                        ..s.clone()
+                    })
+                });
+                let stroke = if sided.is_some() { &sided } else { stroke };
+                let shape = ramped.as_ref().map_or(shape, |r| &r.path);
                 // The fade goes on each paint (`paint_attrs`), not on the
                 // element or its group.
                 let common = {
@@ -874,9 +888,12 @@ fn write_node(
                 let stroke = &round_rect;
                 // A stroke whose width varies along it has no SVG stroke:
                 // it goes as the region it covers, filled (`strokes`).
-                let tapered = stroke
-                    .as_ref()
-                    .and_then(|s| crate::strokes::tapered_outlines(shape, s));
+                let tapered = match &ramped {
+                    Some(r) => Some(r.outlines.clone()),
+                    None => stroke
+                        .as_ref()
+                        .and_then(|s| crate::strokes::tapered_outlines(shape, s)),
+                };
                 // A rect's or an ellipse's stroke is a band lying inside
                 // its edge, where SVG's own stroke straddles it — an
                 // eight-wide border would come out four in and four out,
@@ -1351,8 +1368,17 @@ fn write_node(
                                 if under.is_none() {
                                     let _ = writeln!(out, "{shape_itself}");
                                 }
-                                let mut fill = format!(r#" fill="{}""#, color_hex(doc, &s.color));
-                                let a = fade * s.color.alpha();
+                                let ink = ramped.as_ref().zip(s.ramp()).and_then(|(r, g)| {
+                                    let name = fresh_def_id(&format!("chitrakar-line-{}", child.0));
+                                    write_gradient_over(doc, g, &name, defs, child, r.over)
+                                        .then(|| format!("url(#{name})"))
+                                });
+                                let a = match ink {
+                                    Some(_) => fade,
+                                    None => fade * s.color.alpha(),
+                                };
+                                let ink = ink.unwrap_or_else(|| color_hex(doc, &s.color));
+                                let mut fill = format!(r#" fill="{ink}""#);
                                 if a < 1.0 {
                                     let _ = write!(fill, r#" fill-opacity="{a}""#);
                                 }
@@ -3139,6 +3165,39 @@ fn marker_path(marker: chitrakar_doc::Marker, at_start: bool) -> Option<String> 
     })
 }
 
+/// A gradient over a box of the shape's own space rather than over what it
+/// fills: whether there was one to write.
+fn write_gradient_over(
+    doc: &Document,
+    g: &Gradient,
+    name: &str,
+    defs: &mut String,
+    id: NodeId,
+    [x0, y0, x1, y1]: [f32; 4],
+) -> bool {
+    if matches!(g, Gradient::Conic { .. }) {
+        return false;
+    }
+    let mut def = String::new();
+    write_gradient_def(doc, g, name, &mut def, id);
+    let onto = format!("matrix({} 0 0 {} {x0} {y0})", x1 - x0, y1 - y0);
+    let attr = r#" gradientTransform=""#;
+    let def = match def.contains(attr) {
+        true => def.replacen(
+            attr,
+            &format!(r#" gradientUnits="userSpaceOnUse"{attr}{onto} "#),
+            1,
+        ),
+        false => def.replacen(
+            '>',
+            &format!(r#" gradientUnits="userSpaceOnUse"{attr}{onto}">"#),
+            1,
+        ),
+    };
+    defs.push_str(&def);
+    true
+}
+
 fn write_gradient_def(doc: &Document, g: &Gradient, name: &str, defs: &mut String, id: NodeId) {
     // SVG has no conic gradient. In the box's own units a conic one is
     // the same picture stretched to any box, so the shape keeps its
@@ -3704,6 +3763,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             });
         }
@@ -3754,6 +3814,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: Some(align),
                 });
             }
@@ -4272,6 +4333,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             }))),
         })
@@ -4308,6 +4370,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             }),
             gradient: None,
@@ -4354,6 +4417,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             }),
             gradient: None,
@@ -4452,6 +4516,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                         align: Some(chitrakar_doc::StrokeAlign::Outside),
                     }),
                     gradient: None,
@@ -4522,6 +4587,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                         align,
                     }),
                     gradient: None,
@@ -4597,6 +4663,7 @@ mod tests {
                         start_marker: marker,
                         end_marker: marker,
                         miter: None,
+                        gradient: None,
                         align: None,
                     }),
                     gradient: None,
@@ -4650,6 +4717,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             }),
             gradient: None,
@@ -4708,6 +4776,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             }),
             gradient: None,
@@ -4788,6 +4857,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 }),
                 gradient: None,
@@ -6439,6 +6509,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::Dot,
                     end_marker: chitrakar_doc::Marker::Arrow,
                     miter: None,
+                    gradient: None,
                 });
             }
             doc.apply(Command::AddNode {
@@ -6608,6 +6679,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 // A band lying outside the edge, which SVG and a page
                 // can only say by moving the shape or by clipping — so
                 // it is worth a witness watching them say it.
@@ -6745,6 +6817,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -6780,6 +6853,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -7994,6 +8068,43 @@ mod tests {
             .collect()
     }
 
+    /// A line painted with a gradient is in the file what it is on the page,
+    /// drawn by a reader that is not ours.
+    #[test]
+    fn a_lines_gradient_is_the_pages_in_an_svg() {
+        let doc = chitrakar_doc::fixture::ramped_lines();
+        let theirs = resvg_pixels(&doc);
+        let ours = chitrakar_render::render(&doc).unwrap();
+        for shape in 0..6usize {
+            for line in 0..6usize {
+                let (mut sum, mut far) = (0i32, 0);
+                for y in shape * 80..shape * 80 + 80 {
+                    for x in line * 80..line * 80 + 80 {
+                        let k = y * 480 + x;
+                        let p = ours.pixels[k];
+                        let a = p.a.clamp(0.0, 1.0);
+                        let own = [p.r, p.g, p.b].map(|v| {
+                            let v = (v / a.max(1e-6)).clamp(0.0, 1.0);
+                            (chitrakar_color::linear_to_srgb(v) * a * 255.0).round() as i32
+                        });
+                        let off = (0..3)
+                            .map(|q| (own[q] - i32::from(theirs[k * 4 + q])).abs())
+                            .max()
+                            .unwrap();
+                        sum += off;
+                        far += usize::from(off > 48);
+                    }
+                }
+                let mean = sum as f32 / 6400.0;
+                // (An edge is mixed in light on the page, and as shown there.)
+                assert!(
+                    mean < 2.5 && far < 60,
+                    "shape {shape}, line {line}: {mean} on the whole, {far} far off"
+                );
+            }
+        }
+    }
+
     /// The same page as a reader draws it: premultiplied eight-bit RGBA.
     fn resvg_pixels(doc: &Document) -> Vec<u8> {
         let svg = export_svg(doc).unwrap();
@@ -8489,6 +8600,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }

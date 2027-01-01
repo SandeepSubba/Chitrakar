@@ -1773,6 +1773,7 @@ impl RawPhoto {
             width: width as u32,
             height: height as u32,
             rgba8,
+            inks: None,
         }
     }
 
@@ -1930,6 +1931,7 @@ impl RawPhoto {
             width: width as u32,
             height: height as u32,
             rgba8,
+            inks: None,
         }
     }
 
@@ -2799,6 +2801,7 @@ impl RawPreview {
             width: width as u32,
             height: height as u32,
             rgba8,
+            inks: None,
         }
     }
 

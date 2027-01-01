@@ -243,6 +243,9 @@ export interface Stroke {
    * only, and where the line stops rather than where each dash does. */
   start_marker: Marker;
   end_marker: Marker;
+  /** What it is painted with in place of `color`, in the units of the
+   * outline's own box. */
+  gradient?: Gradient | null;
 }
 
 export type Marker = "None" | "Arrow" | "Bar" | "Dot";

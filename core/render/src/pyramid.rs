@@ -317,6 +317,7 @@ pub fn half(res: &Resource) -> Resource {
         height: hh as u32,
         rgba8: Arc::new(rgba8),
         capture: None,
+        inks: None,
     }
 }
 
@@ -466,6 +467,7 @@ mod tests {
             height: h,
             rgba8: rgba8.into(),
             capture: None,
+            inks: None,
         }
     }
 

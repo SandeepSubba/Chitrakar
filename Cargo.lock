@@ -307,6 +307,7 @@ dependencies = [
  "chitrakar-pdf-in",
  "chitrakar-raw-in",
  "chitrakar-render",
+ "flate2",
  "image-webp",
  "js-sys",
  "libc",

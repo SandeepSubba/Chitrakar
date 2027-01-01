@@ -474,6 +474,16 @@ pub fn gradient_box(shape: &VectorShape) -> (f32, f32, f32, f32) {
     outline_box(shape)
 }
 
+/// The box a stroke's gradient runs over, on the shape it goes round.
+pub fn stroke_gradient_box(
+    shape: &VectorShape,
+    stroke: &chitrakar_doc::Stroke,
+) -> (f32, f32, f32, f32) {
+    let (x0, y0, x1, y1) = gradient_box(shape);
+    let [x0, y0, x1, y1] = stroke.gradient_box([x0, y0, x1, y1]);
+    (x0, y0, x1, y1)
+}
+
 pub fn local_bounds(shape: &VectorShape) -> (f32, f32, f32, f32) {
     match shape {
         VectorShape::Path {
@@ -6222,7 +6232,18 @@ fn render_child(
                               clip: ClipRect,
                               blend: BlendMode,
                               mask: MaskRef<'_>| {
-                    let color = scale_alpha(resolve_color(doc, &stroke.color), node.opacity);
+                    let paint = stroke
+                        .ramp()
+                        .and_then(|g| {
+                            let box_ = stroke_gradient_box(shape, stroke);
+                            Paint::from_gradient_in(doc, g, box_, node.opacity)
+                        })
+                        .unwrap_or_else(|| {
+                            Paint::Solid(scale_alpha(
+                                resolve_color(doc, &stroke.color),
+                                node.opacity,
+                            ))
+                        });
                     // The shape as it was authored, not flattened first:
                     // `stroke_pieces` flattens for itself, and what it
                     // needs the curves for is the *widths*. A stroke's
@@ -6251,9 +6272,9 @@ fn render_child(
                     let thin = (!node.effects.iter().any(|e| e.draws()))
                         .then(|| hairline(shape, stroke, t))
                         .flatten();
-                    let (stroke, color) = match &thin {
-                        Some((wide, share, _)) => (wide, scale_alpha(color, *share)),
-                        None => (stroke, color),
+                    let (stroke, paint) = match &thin {
+                        Some((wide, share, _)) => (wide, paint.faded(*share)),
+                        None => (stroke, paint),
                     };
                     let pieces = stroke_pieces(shape, stroke);
                     let index = PieceIndex::of(&pieces)
@@ -6321,7 +6342,7 @@ fn render_child(
                         doc,
                         shape,
                         t,
-                        &Paint::Solid(color),
+                        &paint,
                         blend,
                         clip,
                         Some(&StrokeGeom {
@@ -7191,7 +7212,7 @@ fn share_within(doc: &Document, id: NodeId, space: Transform, depth: usize) -> O
         } if s.width > 0.0
             // (Not of a rule thinner than a pixel, which is all line.)
             && !matches!(shape, VectorShape::Rect { .. } if thinnest(shape) < THICK)
-            && s.color.alpha()
+            && s.alphas().1
                 < 0.5
                     * match gradient {
                         Some(g) => g
@@ -7584,7 +7605,7 @@ pub fn fullest_cover(doc: &Document, id: NodeId) -> f32 {
                 stroke
                     .as_ref()
                     .filter(|s| s.width > 0.0)
-                    .map_or(inside, |s| inside.max(s.color.alpha()))
+                    .map_or(inside, |s| inside.max(s.alphas().1))
             }
             NodeKind::Text(text) => text
                 .runs
@@ -7691,9 +7712,9 @@ pub fn cover_fades(doc: &Document, base: NodeId) -> Option<f32> {
                 fill: Some(fill),
                 stroke: Some(s),
                 ..
-            } if s.width > 0.0 && fill.alpha() > 0.0 && s.color.alpha() > 0.0 => {
-                let (a, b) = (fill.alpha(), s.color.alpha());
-                (a.min(b), a.max(b))
+            } if s.width > 0.0 && fill.alpha() > 0.0 && s.alphas().1 > 0.0 => {
+                let (a, (b, c)) = (fill.alpha(), s.alphas());
+                (a.min(b), a.max(c))
             }
             NodeKind::Text(text) => {
                 let own = text.fill.alpha();
@@ -10463,6 +10484,7 @@ pub fn offset_outline_at(shape: &VectorShape, by: f32, scale: f32) -> Option<Vec
         start_marker: chitrakar_doc::Marker::None,
         end_marker: chitrakar_doc::Marker::None,
         miter: None,
+        gradient: None,
     };
     // An open path is filled as though a straight edge closed it, and
     // that edge is as much the region's outline as the drawn ones.
@@ -11983,6 +12005,39 @@ impl Paint {
         shape: &VectorShape,
         opacity: f32,
     ) -> Option<Paint> {
+        Self::from_gradient_in(doc, g, local_bounds(shape), opacity)
+    }
+
+    /// The same paint, `share` of it.
+    fn faded(self, share: f32) -> Paint {
+        match self {
+            Paint::Solid(c) => Paint::Solid(scale_alpha(c, share)),
+            Paint::Gradient {
+                kind,
+                mut stops,
+                box_,
+                spread,
+            } => {
+                for (_, c) in &mut stops {
+                    *c = scale_alpha(*c, share);
+                }
+                Paint::Gradient {
+                    kind,
+                    stops,
+                    box_,
+                    spread,
+                }
+            }
+        }
+    }
+
+    /// [`Self::from_gradient`], over a box said.
+    fn from_gradient_in(
+        doc: &Document,
+        g: &Gradient,
+        box_: (f32, f32, f32, f32),
+        opacity: f32,
+    ) -> Option<Paint> {
         let mut stops: Vec<(f32, LinearRgba)> = g
             .stops()
             .iter()
@@ -12017,7 +12072,7 @@ impl Paint {
         Some(Paint::Gradient {
             kind,
             stops,
-            box_: local_bounds(shape),
+            box_,
             spread: g.spread(),
         })
     }
@@ -21739,6 +21794,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             };
             let pieces = stroke_pieces(&shape, &stroke);
             let index = PieceIndex::of(&pieces).expect("a stroke this long is indexed");
@@ -22583,6 +22639,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             }),
             gradient: None,
         };
@@ -22718,6 +22775,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -22796,6 +22854,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -22936,6 +22995,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -22954,6 +23014,7 @@ mod tests {
                         start_marker: start,
                         end_marker: end,
                         miter: None,
+                        gradient: None,
                         ..s
                     });
                 }
@@ -23009,6 +23070,7 @@ mod tests {
                     width: 12.0,
                     end_marker: Marker::Arrow,
                     miter: None,
+                    gradient: None,
                     ..s
                 });
             }
@@ -23057,6 +23119,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -23147,6 +23210,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -23265,6 +23329,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -23304,6 +23369,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                         align: None,
                     }),
                     gradient: None,
@@ -23365,6 +23431,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -23439,6 +23506,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -23961,6 +24029,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -28470,6 +28539,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -29385,6 +29455,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             };
         let path = |points: Vec<[f32; 2]>, closed: bool, smooth: bool| VectorShape::Path {
             points,
@@ -29545,6 +29616,7 @@ mod tests {
             let (closed, smooth) = (rnd() < 0.3, rnd() < 0.3);
             let s = chitrakar_doc::Stroke {
                 miter: None,
+                gradient: None,
                 color: AuthoredColor::Srgb {
                     r: 0.0,
                     g: 0.0,
@@ -30877,6 +30949,7 @@ mod tests {
             start_marker: chitrakar_doc::Marker::None,
             end_marker: chitrakar_doc::Marker::None,
             miter: None,
+            gradient: None,
         };
         let zoomed = Transform {
             a: 1.6,
@@ -32818,6 +32891,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: chitrakar_doc::Marker::Arrow,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -32857,6 +32931,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Outside),
             });
         }
@@ -34330,6 +34405,7 @@ mod tests {
             start_marker: Default::default(),
             end_marker: Default::default(),
             miter: None,
+            gradient: None,
             align: Some(align),
         };
         let boxed = |shape: VectorShape, align: StrokeAlign| {
@@ -34420,6 +34496,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: Some(StrokeAlign::Inside),
                 });
             }
@@ -34553,6 +34630,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -34612,6 +34690,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -34669,6 +34748,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -35083,6 +35163,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             inside.push(star);
@@ -35401,6 +35482,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         star.effects = vec![Effect::Outline {
@@ -35506,6 +35588,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -35620,6 +35703,7 @@ mod tests {
             start_marker: Marker::None,
             end_marker: Marker::None,
             miter: None,
+            gradient: None,
             align: None,
         };
         let pieces = stroke_pieces(&shape, &stroke);
@@ -35701,6 +35785,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Outside),
             });
         }
@@ -35919,6 +36004,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Centre),
             });
         }
@@ -35976,6 +36062,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                     align: Some(align),
                 });
             }
@@ -36113,6 +36200,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -36161,6 +36249,7 @@ mod tests {
                     start_marker: Marker::None,
                     end_marker: end,
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -36242,6 +36331,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -36294,6 +36384,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::Arrow,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -36471,6 +36562,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -36656,6 +36748,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: Some(chitrakar_doc::StrokeAlign::Inside),
                 });
             }
@@ -41041,6 +41134,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -41113,6 +41207,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -43233,6 +43328,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -43287,6 +43383,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -43444,6 +43541,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -43531,6 +43629,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -43617,6 +43716,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: Some(chitrakar_doc::StrokeAlign::Centre),
                 });
             }
@@ -43712,6 +43812,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -44628,6 +44729,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         node.blend = BlendMode::Overlay;
@@ -47736,6 +47838,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         // A blend, which is what puts the layer on a surface of its own —
@@ -48459,6 +48562,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                         align: None,
                     });
                 }
@@ -48745,6 +48849,7 @@ mod tests {
             start_marker: Default::default(),
             end_marker: Default::default(),
             miter: None,
+            gradient: None,
         }
     }
 

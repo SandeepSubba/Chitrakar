@@ -17,7 +17,7 @@
 //! stroke laid inside a region is cut by it. A layer holding any of those
 //! is left to go as pixels.
 
-use chitrakar_doc::PaintStroke;
+use chitrakar_doc::{PaintStroke, Stroke, StrokeAlign, VectorShape};
 
 /// One piece of an outline, from wherever the one before it ended.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -212,6 +212,152 @@ pub(crate) fn tapered_outlines(
     )))
 }
 
+/// A line painted with a gradient, as the region it covers: no format's own
+/// stroke is relied on for one, whose ramp each reader runs over a box of its
+/// own idea of. With the shape as a path to cut it by, and which side of the
+/// path is kept.
+pub(crate) struct Ramped {
+    pub path: VectorShape,
+    pub outlines: Vec<Outline>,
+    pub side: StrokeAlign,
+    /// What the ramp runs over.
+    pub over: [f32; 4],
+}
+
+pub(crate) fn ramped(shape: &VectorShape, stroke: &Stroke) -> Option<Ramped> {
+    stroke.ramp()?;
+    if !(stroke.width > 0.0 && stroke.width.is_finite()) {
+        return None;
+    }
+    let (x0, y0, x1, y1) = chitrakar_render::stroke_gradient_box(shape, stroke);
+    let over = [x0, y0, x1, y1];
+    let round = round_path(shape);
+    let dashed = stroke.dash.iter().any(|d| *d > 0.0);
+    if round.is_some() && dashed {
+        // The dashes of a rectangle's band and an ellipse's are where they lie.
+        return Some(Ramped {
+            outlines: piece_outlines(&chitrakar_render::stroke_pieces(shape, stroke)),
+            path: round?,
+            side: StrokeAlign::Centre,
+            over,
+        });
+    }
+    let side = chitrakar_doc::stroke_align(shape, stroke);
+    // An ellipse's band lies between two ellipses, as the engine draws it,
+    // and not along lines beside the one.
+    if let VectorShape::Ellipse { rx, ry } = *shape {
+        let w = stroke.width;
+        // (One outside reaches in under what it is cut by.)
+        let (out, inward, side) = match side {
+            StrokeAlign::Inside => (0.0, w, StrokeAlign::Centre),
+            StrokeAlign::Centre => (0.5 * w, 0.5 * w, StrokeAlign::Centre),
+            StrokeAlign::Outside => (w, 0.5 * w, StrokeAlign::Outside),
+        };
+        let mut outlines = vec![ellipse([rx, ry], [rx + out, ry + out], false)];
+        if rx > inward && ry > inward {
+            outlines.push(ellipse([rx, ry], [rx - inward, ry - inward], true));
+        }
+        return Some(Ramped {
+            path: round?,
+            outlines,
+            side,
+            over,
+        });
+    }
+    let mut line = stroke.clone();
+    line.align = Some(side);
+    if round.is_some() {
+        line.join = chitrakar_doc::StrokeJoin::Round;
+        line.widths = Vec::new();
+    }
+    let path = round.unwrap_or_else(|| shape.clone());
+    Some(Ramped {
+        outlines: piece_outlines(&chitrakar_render::stroke_pieces(&path, &line)),
+        path,
+        side,
+        over,
+    })
+}
+
+/// An ellipse about `c`, wound the way the discs are or the other, which
+/// takes it out of one round it.
+fn ellipse(c: [f32; 2], [rx, ry]: [f32; 2], other_way: bool) -> Outline {
+    let turn = if other_way { -1.0 } else { 1.0 };
+    let map = |p: [f32; 2]| [c[0] + p[0] * rx * turn, c[1] + p[1] * ry];
+    let unit = disc([0.0, 0.0], 1.0);
+    Outline {
+        start: map(unit.start),
+        pieces: unit
+            .pieces
+            .iter()
+            .map(|p| match *p {
+                Piece::Line(e) => Piece::Line(map(e)),
+                Piece::Cubic(a, b, e) => Piece::Cubic(map(a), map(b), map(e)),
+            })
+            .collect(),
+    }
+}
+
+/// A rectangle or an ellipse as the path round it.
+fn round_path(shape: &VectorShape) -> Option<VectorShape> {
+    let (points, handles) = match *shape {
+        VectorShape::Rect {
+            width: w,
+            height: h,
+            radius,
+        } => {
+            let r = radius.min(w / 2.0).min(h / 2.0).max(0.0);
+            if r <= 0.0 {
+                (vec![[0.0, 0.0], [w, 0.0], [w, h], [0.0, h]], Vec::new())
+            } else {
+                let k = r * QUARTER;
+                (
+                    vec![
+                        [r, 0.0],
+                        [w - r, 0.0],
+                        [w, r],
+                        [w, h - r],
+                        [w - r, h],
+                        [r, h],
+                        [0.0, h - r],
+                        [0.0, r],
+                    ],
+                    vec![
+                        [-k, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, k, 0.0],
+                        [0.0, -k, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, k],
+                        [k, 0.0, 0.0, 0.0],
+                        [0.0, 0.0, -k, 0.0],
+                        [0.0, k, 0.0, 0.0],
+                        [0.0, 0.0, 0.0, -k],
+                    ],
+                )
+            }
+        }
+        VectorShape::Ellipse { rx, ry } => {
+            let (kx, ky) = (rx * QUARTER, ry * QUARTER);
+            (
+                vec![[rx, 0.0], [2.0 * rx, ry], [rx, 2.0 * ry], [0.0, ry]],
+                vec![
+                    [-kx, 0.0, kx, 0.0],
+                    [0.0, -ky, 0.0, ky],
+                    [kx, 0.0, -kx, 0.0],
+                    [0.0, ky, 0.0, -ky],
+                ],
+            )
+        }
+        _ => return None,
+    };
+    Some(VectorShape::Path {
+        points,
+        handles,
+        closed: true,
+        smooth: false,
+        subpaths: Vec::new(),
+    })
+}
+
 /// An outline's signed area, its curves taken by their control polygon —
 /// enough to tell which way it winds.
 fn signed_area(o: &Outline) -> f32 {
@@ -387,6 +533,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             };
             let all = tapered_outlines(&shape, &stroke).unwrap();

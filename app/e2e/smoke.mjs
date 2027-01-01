@@ -32854,13 +32854,18 @@ assert(
   await page.keyboard.type("Menu");
   await page.keyboard.press("Control+Enter");
   await page.waitForTimeout(250);
+  // (At a size of its own: at the last block's, large, there was a gap as
+  // wide inside a price as the one it looks for before it.)
+  await page.locator('input[aria-label="Size"]').fill("24");
+  await page.keyboard.press("Enter");
   const words = page.locator('textarea[aria-label="Text content"]');
   await words.fill("Tea\t2.40\nEspresso doppio\t3.10\nCake\t4.00");
   await words.evaluate((el) => el.blur());
   await page.waitForTimeout(400);
   const height = Number(await page.locator('input[aria-label="H size"]').inputValue());
+  const top = Number(await page.locator('input[aria-label="Y position"]').inputValue());
   const starts = await page.evaluate(
-    ([x0, y0, k, step]) => {
+    ([x0, y0, k, step, top]) => {
       const el = document.getElementById("engine-canvas");
       const r = el.getBoundingClientRect();
       const q = el.width / r.width;
@@ -32871,14 +32876,14 @@ assert(
         let [at, clear] = [0, 0];
         for (let x = 590; x > 40; x--) {
           let on = false;
-          for (let y = 60 + n * step + 6; y < 60 + n * step + step - 6; y++) on ||= ink(x, y);
+          for (let y = top + n * step + 6; y < top + n * step + step - 6; y++) on ||= ink(x, y);
           if (on) [at, clear] = [x, 0];
           else if (at && ++clear > 14) break;
         }
         return at;
       });
     },
-    [b.x, b.y, s, height / 3],
+    [b.x, b.y, s, height / 3, top],
   );
   assert(starts[0] > 200 && starts.every((x) => Math.abs(x - starts[0]) <= 3), `prices after tabs line up (${starts})`);
 
@@ -35107,6 +35112,473 @@ assert(
   const print = await p.locator('[aria-label="Resize page"] .print-size').innerText();
   assert(/^2,12\d /.test(print) && / 180(\.\d+)? × /.test(print), `a page is resized to millimetres, and stays that at another resolution (${print})`);
   await p.keyboard.press("Escape");
+  await ctx.close();
+}
+
+// 9hb. A line painted with a gradient: chosen in the panel, drawn across the
+// shape's box, in an SVG as a gradient, and one step to take back.
+{
+  await newDocument(400, 300, "rgb");
+  await pickTool("Rect");
+  const r = await page.locator("#engine-page").boundingBox();
+  const k = r.width / 400;
+  await page.mouse.move(r.x + 50 * k, r.y + 50 * k);
+  await page.mouse.down();
+  await page.mouse.move(r.x + 350 * k, r.y + 250 * k, { steps: 4 });
+  await page.mouse.up();
+  await page.waitForTimeout(200);
+  if (!(await page.locator('input[aria-label="Stroke enabled"]').isChecked())) await page.check('input[aria-label="Stroke enabled"]');
+  await page.locator('input[type="range"][aria-label="Stroke width"]').fill("20");
+  await page.locator('input[type="range"][aria-label="Stroke width"]').blur();
+  await page.selectOption('select[aria-label="Stroke type"]', "linear");
+  await page.waitForTimeout(250);
+  const seen = async (x, y) => {
+    const shot = await page.screenshot({ clip: { x: Math.round(r.x + x * k), y: Math.round(r.y + y * k), width: 2, height: 2 } });
+    return page.evaluate(async (b64) => {
+      const g = new OffscreenCanvas(2, 2).getContext("2d");
+      g.drawImage(await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob()), 0, 0);
+      return [...g.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+    }, shot.toString("base64"));
+  };
+  const [left, right] = [await seen(58, 150), await seen(342, 150)];
+  const svg = readFileSync(await (await exportAs("SVG")).path(), "utf8");
+  const stops = await page.locator('[aria-label^="Stroke stop"]').count();
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(250);
+  const back = await seen(342, 150);
+  assert(
+    left[0] < 60 && right[0] > 200 && back[0] < 60 && stops > 0 && /<linearGradient[^>]*userSpaceOnUse/.test(svg),
+    `a line is painted with a gradient across its shape (${left}; ${right}; ${back}; ${stops})`,
+  );
+}
+
+// 9hc. The hundred-and-ninety-first audit's, a designer for screens. A box
+// typed wider keeps its border and corners; a level rule fills whole pixels;
+// the name box brings the panel back; a copy of a copy goes as far again; each
+// step is said, alike or not; and the words of a heading, each in its look.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 }, acceptDownloads: true });
+  await ctx.grantPermissions(["clipboard-read", "clipboard-write"], { origin: "http://localhost:8123" }).catch(() => {});
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const k = r.width / 1280;
+  const drag = async (key, x0, y0, x1, y1, alt) => {
+    if (key) await p.keyboard.press(key);
+    await p.mouse.move(r.x + x0 * k, r.y + y0 * k);
+    if (alt) await p.keyboard.down("Alt");
+    await p.mouse.down();
+    await p.mouse.move(r.x + x1 * k, r.y + y1 * k, { steps: 5 });
+    await p.mouse.up();
+    if (alt) await p.keyboard.up("Alt");
+    await p.waitForTimeout(200);
+  };
+  const box = async (name) => Number(await p.locator(`input[aria-label="${name}"]`).inputValue());
+  const give = async (name, v) => {
+    await p.locator(`input[aria-label="${name}"]`).fill(String(v));
+    await p.keyboard.press("Enter");
+    await p.waitForTimeout(200);
+  };
+  const out = async (format, area) => {
+    await p.keyboard.press("Control+Shift+E");
+    await p.waitForSelector('[role=dialog][aria-label="Export"]');
+    await p.click(`.export-formats .preset:text-is("${format}")`);
+    await p.selectOption('select[aria-label="Area"]', area);
+    await p.waitForTimeout(150);
+    const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".modal-actions .primary")]);
+    await p.waitForTimeout(200);
+    return [dl.suggestedFilename(), readFileSync(await dl.path(), "utf8")];
+  };
+  // A field, its sides free of one another.
+  await drag("r", 100, 100, 220, 140);
+  await p.locator('input[type="range"][aria-label="Corner radius"]').fill("6");
+  await p.locator('input[type="range"][aria-label="Corner radius"]').blur();
+  await p.check('input[aria-label="Stroke enabled"]');
+  await p.waitForTimeout(150);
+  const chain = p.locator('button[aria-label="Keep the proportions"]');
+  if ((await chain.getAttribute("aria-pressed")) === "true") await chain.click();
+  await give("W size", 360);
+  const [named, field] = await out("SVG", "selection");
+  const radius = Number(await p.locator('input[type="range"][aria-label="Corner radius"]').inputValue());
+  assert((await box("W size")) === 360 && radius === 6 && !/matrix\(\s*[^1]/.test(field) && /Rect 1\.svg$/.test(named), `a box typed wider keeps its border and corners, and its file its name (${await box("W size")}; ${radius}; ${named}; ${field.match(/<rect[^>]*>/g)})`);
+
+  // A rule: level, a pixel wide, and dark for the whole of one row.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("l");
+  await p.mouse.move(r.x + 100.3 * k, r.y + 300.2 * k);
+  await p.mouse.down();
+  await p.keyboard.down("Shift");
+  await p.mouse.move(r.x + 500 * k, r.y + 300.4 * k, { steps: 4 });
+  await p.mouse.up();
+  await p.keyboard.up("Shift");
+  await p.waitForTimeout(200);
+  await p.locator('input[type="range"][aria-label="Stroke width"]').fill("1");
+  await p.locator('input[type="range"][aria-label="Stroke width"]').blur();
+  await p.waitForTimeout(200);
+  const rule = (await out("SVG", "selection"))[1];
+  const tall = Number(/viewBox="[-\d.]+ [-\d.]+ [\d.]+ ([\d.]+)"/.exec(rule)?.[1]);
+  assert(tall === 1, `a level rule a pixel wide is one row of them (${tall}; ${rule.match(/<path[^>]*>/g)})`);
+
+  // Hidden with the tools, the panel is back for the name.
+  await p.keyboard.press("v");
+  await p.keyboard.press("Control+\\");
+  await p.keyboard.press("F2");
+  await p.waitForTimeout(200);
+  await p.keyboard.type("Divider");
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(200);
+  assert((await p.locator('.layer-list li:has-text("Divider")').count()) === 1, "F2 with the panel hidden brings it back to type in");
+
+  // Alt-dragged off, and another copy: as far again.
+  await p.keyboard.press("Escape");
+  await drag("v", 300, 101, 300, 201, true);
+  const first = await box("Y position");
+  await p.keyboard.press("Control+j");
+  await p.waitForTimeout(250);
+  const second = await box("Y position");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(150);
+  assert(Math.abs(first - 200) < 9 && Math.abs(second - first - (first - 100)) < 0.6, `a copy of a copy goes as far again, in one step (${first}; ${second})`);
+
+  // The same nudge said each time.
+  const line = p.locator('[aria-label="Last step"]');
+  await p.evaluate(() => {
+    window.__said = 0;
+    new MutationObserver(() => window.__said++).observe(document.querySelector('[aria-label="Last step"]'), { childList: true, characterData: true, subtree: true });
+  });
+  for (let i = 0; i < 3; i++) {
+    await p.keyboard.press("ArrowRight");
+    await p.waitForTimeout(900);
+  }
+  const heard = await p.evaluate(() => window.__said);
+  assert(heard >= 3, `a step like the last is said again (${heard}; ${await line.innerText()})`);
+
+  // A bold heading with a plain word in it, for another program.
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("t");
+  await p.mouse.click(r.x + 100 * k, r.y + 500 * k);
+  await p.keyboard.type("Big plain sale");
+  await p.keyboard.press("Control+a");
+  await p.locator('button[aria-label="Bold"]').click();
+  const T = p.locator('textarea[aria-label="Text on canvas"]');
+  await T.evaluate((e) => {
+    e.focus();
+    e.setSelectionRange(4, 9);
+  });
+  await p.waitForTimeout(150);
+  await p.locator('button[aria-label="Bold"]').click();
+  await p.waitForTimeout(150);
+  await T.evaluate((e) => {
+    e.focus();
+    e.select();
+  });
+  await p.keyboard.press("Control+c");
+  const html = await p.evaluate(async () => (await (await navigator.clipboard.read())[0].getType("text/html")).text());
+  assert(/font-weight:bold/.test(html) && /font-weight:normal[^>]*>plain/.test(html), `a plain word of a bold heading is plain elsewhere too (${html.replace(/data-chitrakar-text="[^"]*"/, "")})`);
+  await ctx.close();
+}
+
+// 9hd. Dragged from inside what is picked out, that part of a layer comes off
+// it, with the region; two shapes divided are their pieces; and the other half
+// of a shape, mirrored beside it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => (said.push(d.message()), d.accept()));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const k = r.width / 1280;
+  const drag = async (key, x0, y0, x1, y1) => {
+    if (key) await p.keyboard.press(key);
+    await p.mouse.move(r.x + x0 * k, r.y + y0 * k);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x1 * k, r.y + y1 * k, { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  const clear = async (x, y) => {
+    const shot = await p.screenshot({ clip: { x: Math.round(r.x + x * k), y: Math.round(r.y + y * k), width: 2, height: 2 } });
+    return p.evaluate(async (b64) => {
+      const im = await createImageBitmap(await (await fetch(`data:image/png;base64,${b64}`)).blob());
+      const c = new OffscreenCanvas(2, 2).getContext("2d");
+      c.drawImage(im, 0, 0);
+      return [...c.getImageData(0, 0, 1, 1).data.slice(0, 3)].join();
+    }, shot.toString("base64"));
+  };
+  const pick = async (sub, item) => {
+    await p.click('.menu-label:text-is("Layer")');
+    await p.waitForTimeout(120);
+    await p.locator(".menu-pop:not(.sub) .menu-item.has-sub", { hasText: sub }).first().hover();
+    await p.locator(".menu-pop.sub .menu-item", { hasText: item }).first().click();
+    await p.waitForTimeout(300);
+  };
+  const rows = () => p.locator(".layer-list li").count();
+  await drag("r", 200, 200, 500, 400);
+  const [ground, ink] = [await clear(700, 300), await clear(300, 300)];
+  await drag("m", 150, 150, 300, 450);
+  await drag("v", 250, 300, 250, 550);
+  const off = [await clear(250, 300), await clear(250, 550), await clear(400, 300)];
+  const two = await rows();
+  // And again from where it now lies: it, and the region, and no more layers.
+  await drag(null, 250, 550, 850, 550);
+  const on = [await clear(250, 550), await clear(850, 550), await rows()];
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(250);
+  const back = [await clear(250, 300), await clear(250, 550), await rows()];
+  assert(
+    off[0] === ground && off[1] === ink && off[2] === ink && two === 2 && on[0] === ground && on[1] === ink && on[2] === 2 && back[0] === ink && back[1] === ground && back[2] === 1,
+    `dragged from inside a region, what it holds comes off (${ground} ${ink}: ${off} ${two}; ${on}; ${back}; ${said})`,
+  );
+  await p.keyboard.press("Control+d");
+  await p.keyboard.press("Escape");
+  await drag("e", 400, 300, 600, 500);
+  await p.keyboard.press("v");
+  await p.locator(".layer-list li").nth(1).click({ modifiers: ["Shift"] });
+  await pick("Combine", "Divide where they cross");
+  const pieces = await rows();
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(200);
+  assert(pieces === 3 && (await rows()) === 2, `two shapes that cross divide in three, in one step (${pieces}; ${said})`);
+  await p.keyboard.press("Escape");
+  await p.mouse.click(r.x + 250 * k, r.y + 250 * k);
+  await pick("Transform", "Mirrored copy to the right");
+  const at = [await p.locator('input[aria-label="X position"]').inputValue(), await rows()];
+  assert(Math.abs(Number(at[0]) - 500) < 2 && at[1] === 3, `a mirrored copy stands edge to edge beside it (${at})`);
+  await ctx.close();
+}
+
+// 9he. Pulled at a zoom between whole ones, a box's sides lie on whole pixels,
+// and with Ctrl where they are put; several boxes made wider keep their
+// borders; a copy come back to by undoing the next goes on as far as it went;
+// and F2 names the layer from a number's box.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 }, acceptDownloads: true });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const k = r.width / 1280;
+  const drag = async (x0, y0, x1, y1, mods = []) => {
+    await p.mouse.move(r.x + x0 * k, r.y + y0 * k);
+    for (const m of mods) await p.keyboard.down(m);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x1 * k, r.y + y1 * k, { steps: 5 });
+    await p.mouse.up();
+    for (const m of mods) await p.keyboard.up(m);
+    await p.waitForTimeout(250);
+  };
+  const box = async () =>
+    (await Promise.all(["X position", "Y position", "W size", "H size"].map((l) => p.locator(`[aria-label="${l}"]`).inputValue()))).map(Number);
+  await p.keyboard.press("r");
+  await drag(200, 200, 400, 300);
+  await p.keyboard.press("v");
+  await drag(400, 250, 461.37, 250);
+  const side = await box();
+  await drag(200, 200, 143.63, 171.41);
+  const corner = await box();
+  const at = [corner[0] + corner[2], corner[1] + corner[3]];
+  await drag(at[0], at[1], at[0] + 30.4, at[1] + 15.1, ["Control"]);
+  const loose = await box();
+  const whole = (v) => Number.isInteger(v);
+  assert(
+    Math.abs(k - 1) > 0.05 && side.every(whole) && side[2] > 255 && side[3] === 100 && corner[0] < 160 && corner.every(whole) && loose[2] > corner[2] + 10 && !whole(loose[2]),
+    `pulled at ${Math.round(k * 100)}%, a box lies on whole pixels (${side}; ${corner}; with Ctrl ${loose})`,
+  );
+  await p.locator('[aria-label="X position"]').click();
+  await p.keyboard.press("F2");
+  await p.waitForTimeout(250);
+  const named = await p.evaluate(() => document.activeElement?.closest(".layer-list") !== null && document.activeElement instanceof HTMLInputElement);
+  await p.keyboard.press("Escape");
+  assert(named, "F2 in a number's box names the layer");
+
+  // A copy dragged off, gone on with, undone, and gone on with again.
+  const [x, y, w, h] = await box();
+  await drag(x + w / 2, y + h / 2, x + w / 2 + 100, y + h / 2 + 60, ["Alt"]);
+  const first = await box();
+  for (const key of ["Control+j", "Control+j", "Control+z", "Control+j"]) {
+    await p.keyboard.press(key);
+    await p.waitForTimeout(200);
+  }
+  const third = await box();
+  assert(
+    Math.abs(third[0] - x - 3 * (first[0] - x)) < 0.05 && Math.abs(third[1] - y - 3 * (first[1] - y)) < 0.05,
+    `a copy come back to goes on as far as it went (${x},${y}; ${first}; ${third})`,
+  );
+
+  // Two boxes with a border, both made twice as wide.
+  await p.keyboard.press("Control+a");
+  await p.keyboard.press("Delete");
+  await p.keyboard.press("r");
+  await drag(200, 200, 400, 300);
+  await p.check('input[aria-label="Stroke enabled"]');
+  await p.waitForTimeout(250);
+  await p.keyboard.press("Control+j");
+  await p.waitForTimeout(250);
+  await p.locator(".layer-list li").nth(1).click({ modifiers: ["Shift"] });
+  const [, , wide] = await box();
+  await p.locator('[aria-label="W size"]').fill(String(wide * 2));
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(300);
+  const both = await box();
+  await p.keyboard.press("Control+Shift+E");
+  await p.waitForSelector('[role=dialog][aria-label="Export"]');
+  await p.click('.export-formats .preset:text-is("SVG")');
+  await p.waitForTimeout(300);
+  const [dl] = await Promise.all([p.waitForEvent("download"), p.click(".modal-actions .primary")]);
+  const file = readFileSync(await dl.path(), "utf8");
+  const stretched = [...file.matchAll(/matrix\(([^)]*)\)/g)].filter((m) => m[1].split(/[ ,]+/)[0] !== m[1].split(/[ ,]+/)[3]);
+  assert(Math.abs(both[2] - 2 * wide) < 0.02 && stretched.length === 0, `several boxes made wider keep their borders (${both}; ${wide}; ${stretched})`);
+  await ctx.close();
+}
+
+// 9hf. A corner pulled slowly follows the pointer whatever the steps between
+// come to; a round piece carried off a layer is the one that goes on, drag after
+// drag and by the arrows, its region with it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const r = await p.locator("#engine-page").boundingBox();
+  const k = r.width / 1280;
+  const drag = async (x0, y0, x1, y1, steps = 5) => {
+    await p.mouse.move(r.x + x0 * k, r.y + y0 * k);
+    await p.mouse.down();
+    await p.mouse.move(r.x + x1 * k, r.y + y1 * k, { steps });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  const box = async () =>
+    (await Promise.all(["X position", "Y position", "W size", "H size"].map((l) => p.locator(`[aria-label="${l}"]`).inputValue()))).map(Number);
+  await p.keyboard.press("r");
+  await drag(200, 200, 400, 300);
+  await p.keyboard.press("v");
+  const sizes = [];
+  for (const [to, steps] of [
+    [494, 23],
+    [448, 17],
+    [521, 31],
+    [600, 40],
+  ]) {
+    const [x, y, w, h] = await box();
+    await drag(x + w, y + h, to, 200 + (to - 200) / 2, steps);
+    sizes.push([to - 200, ...(await box()).slice(2)]);
+  }
+  assert(
+    sizes.every(([want, w, h]) => Math.abs(w - want) < 2 && Math.abs(h - want / 2) < 2),
+    `a corner pulled slowly goes where the pointer does (${sizes.join("; ")})`,
+  );
+  const rows = () => p.locator(".layer-list li").count();
+  await p.keyboard.press("Shift+M");
+  await drag(250, 220, 390, 360);
+  await p.keyboard.press("v");
+  const many = [];
+  await drag(320, 290, 320, 560);
+  many.push(await rows());
+  const first = await box();
+  for (let i = 0; i < 5; i++) await p.keyboard.press("Shift+ArrowRight");
+  await p.waitForTimeout(250);
+  const nudged = await box();
+  await drag(370, 560, 570, 560);
+  many.push(await rows());
+  await drag(570, 560, 770, 560);
+  many.push(await rows());
+  const last = await box();
+  assert(
+    many.every((n) => n === 2) && Math.abs(nudged[0] - first[0] - 50) < 1 && Math.abs(last[0] - first[0] - 450) < 3,
+    `a round piece is carried on and on, region and all (${many}; ${first[0]} ${nudged[0]} ${last[0]})`,
+  );
+  await ctx.close();
+}
+
+// 9hg. A page held to its own ratio is cropped by the first drag; and dragged
+// from inside a region just after healing, it is the photograph's piece that
+// comes off, the healed spot with it.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 950 } });
+  const p = await ctx.newPage();
+  const said = [];
+  p.on("dialog", (d) => (said.push(d.message()), d.accept()));
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1200);
+  const b64 = await p.evaluate(async () => {
+    const c = new OffscreenCanvas(900, 600);
+    const g = c.getContext("2d");
+    g.fillStyle = "#c8a48c";
+    g.fillRect(0, 0, 900, 600);
+    g.fillStyle = "#301810";
+    g.beginPath();
+    g.arc(300, 200, 7, 0, 7);
+    g.fill();
+    const bytes = new Uint8Array(await (await c.convertToBlob()).arrayBuffer());
+    return btoa(String.fromCharCode(...bytes));
+  });
+  await p.setInputFiles('input[accept^="image/*,"]', { name: "face.png", mimeType: "image/png", buffer: Buffer.from(b64, "base64") });
+  await p.waitForTimeout(900);
+  const size = () => p.evaluate(() => document.querySelector("#engine-page").getBoundingClientRect().toJSON());
+  let r = await size();
+  const k = r.width / 900;
+  const at = (x, y) => [r.x + x * k, r.y + y * k];
+  const drag = async (x0, y0, x1, y1) => {
+    await p.mouse.move(...at(x0, y0));
+    await p.mouse.down();
+    await p.mouse.move(...at(x1, y1), { steps: 6 });
+    await p.mouse.up();
+    await p.waitForTimeout(300);
+  };
+  const seen = async (x, y) => {
+    const [cx, cy] = at(x, y);
+    const shot = await p.screenshot({ clip: { x: Math.round(cx), y: Math.round(cy), width: 2, height: 2 } });
+    return p.evaluate(async (b) => {
+      const im = await createImageBitmap(await (await fetch(`data:image/png;base64,${b}`)).blob());
+      const c = new OffscreenCanvas(2, 2).getContext("2d");
+      c.drawImage(im, 0, 0);
+      return [...c.getImageData(0, 0, 1, 1).data.slice(0, 3)];
+    }, shot.toString("base64"));
+  };
+  const mole = await seen(300, 200);
+  await p.click('button[aria-label="Heal"]');
+  await p.mouse.move(...at(300, 200));
+  await p.keyboard.press("]");
+  await p.mouse.down();
+  await p.mouse.up();
+  await p.waitForTimeout(600);
+  const healed = await seen(300, 200);
+  await p.keyboard.press("m");
+  await drag(240, 140, 360, 260);
+  await p.keyboard.press("v");
+  await drag(270, 170, 570, 370);
+  const [there, gone, beside] = [await seen(600, 400), await seen(300, 200), await seen(150, 400)];
+  const skin = (c) => Math.abs(c[0] - 200) < 8 && Math.abs(c[1] - 164) < 8;
+  assert(
+    Math.abs(k - 1) < 0.6 && mole[0] < 90 && skin(healed) && skin(there) && skin(beside) && !skin(gone),
+    `a piece dragged off just after healing is healed (${mole}; ${healed}; ${there}; left ${gone}; ${beside}; ${said})`,
+  );
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+d");
+  await p.click('button[aria-label="Crop"]');
+  await p.waitForTimeout(200);
+  await p.locator('select[aria-label="Crop ratio"]').selectOption("3:2");
+  await p.waitForTimeout(200);
+  r = await size();
+  await drag(150, 120, 600, 420);
+  await p.keyboard.press("Enter");
+  await p.waitForTimeout(500);
+  const now = await p.evaluate(() => document.querySelector(".status, footer, [aria-label='Document size']")?.textContent ?? "");
+  const after = await p.locator("body").innerText();
+  assert(/450\s*[×x]\s*300/.test(now + after), `the first drag crops a page held to its own ratio (${now}; ${(after.match(/\d+\s*[×x]\s*\d+/g) ?? []).slice(0, 4)}; ${said})`);
   await ctx.close();
 }
 

@@ -567,6 +567,20 @@ impl WasmSession {
         serde_json::to_string(&rows).unwrap_or_else(|_| "[]".into())
     }
 
+    /// `Session::resized`: the command giving a shape the size a stretch
+    /// would, as JSON; none where it is to be stretched.
+    pub fn resized(
+        &self,
+        id: f64,
+        transform_json: &str,
+        bordered: bool,
+    ) -> Result<Option<String>, JsError> {
+        let transform = from_page(transform_json).map_err(|e| JsError::new(&e))?;
+        let cmd = self.inner.resized(NodeId(id as u64), transform, bordered);
+        cmd.map(|c| serde_json::to_string(&c).map_err(|e| JsError::new(&e.to_string())))
+            .transpose()
+    }
+
     /// The command that gives a frame a new size and moves what is in it
     /// by how each layer is pinned, as JSON — apply it with `preview`
     /// while a corner is being dragged and with `apply` when it is let
@@ -917,6 +931,24 @@ impl WasmSession {
             .collect()
     }
 
+    /// `Session::region_cuts`.
+    pub fn region_cuts(&self, id: f64) -> bool {
+        self.inner.region_cuts(NodeId(id as u64))
+    }
+
+    /// `Session::region_over`.
+    pub fn region_over(&self, id: f64) -> bool {
+        self.inner.region_over(NodeId(id as u64))
+    }
+
+    /// `Session::float_region`.
+    pub fn float_region(&mut self, id: f64) -> Result<Vec<f64>, JsError> {
+        self.inner
+            .float_region(NodeId(id as u64))
+            .map(|v| v.into_iter().map(|n| n.0 as f64).collect())
+            .map_err(to_js)
+    }
+
     /// `Session::duplicate_region`.
     pub fn duplicate_region(&mut self, id: f64) -> Result<Vec<f64>, JsError> {
         self.inner
@@ -1078,6 +1110,24 @@ impl WasmSession {
         self.inner
             .merge_layers(&ids)
             .map(|n| n.0 as f64)
+            .map_err(to_js)
+    }
+
+    /// `Session::divide_nodes`.
+    pub fn divide_nodes(&mut self, ids: Vec<f64>) -> Result<Vec<f64>, JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|i| NodeId(i as u64)).collect();
+        self.inner
+            .divide_nodes(&ids)
+            .map(|v| v.into_iter().map(|n| n.0 as f64).collect())
+            .map_err(to_js)
+    }
+
+    /// `Session::mirror_copies`.
+    pub fn mirror_copies(&mut self, ids: Vec<f64>, horizontal: bool) -> Result<Vec<f64>, JsError> {
+        let ids: Vec<NodeId> = ids.into_iter().map(|i| NodeId(i as u64)).collect();
+        self.inner
+            .mirror_copies(&ids, horizontal)
+            .map(|v| v.into_iter().map(|n| n.0 as f64).collect())
             .map_err(to_js)
     }
 
@@ -2837,6 +2887,7 @@ fn image_of(rgba8: Vec<u8>, width: u32, height: u32) -> chitrakar_codecs::Source
         width,
         height,
         rgba8,
+        inks: None,
     }
 }
 

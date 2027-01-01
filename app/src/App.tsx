@@ -2570,7 +2570,8 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   // where held it is the hand: kept here, a zoom typed into the bar's box
   // and Enter left Space unheard, and the drag after it moved the layer.
   const space = e.key === " " && e.currentTarget.type === "number";
-  if (!e.ctrlKey && !e.metaKey && !space) e.stopPropagation();
+  // (F2 as well, which names the picked layer from anywhere.)
+  if (!e.ctrlKey && !e.metaKey && !space && e.key !== "F2") e.stopPropagation();
   // Escape puts back what the field said, as the text box's does: what
   // was typed is not taken when the field is let go of.
   // With nothing typed it leaves the field, for the layer's row as a
@@ -3154,6 +3155,9 @@ interface ToolDrag {
    * move restates it from here rather than nudging it along, which is
    * what makes the whole drag one entry in history. */
   region?: Mask;
+  /** Move tool: pressed inside what is picked out: the layer it takes that
+   * part of, the region as it was, and whether a copy is carried instead. */
+  carries?: { id: NodeId; was: Mask; cuts: boolean; copy: boolean };
   /** Brush: a width multiplier per recorded sample. */
   widths?: number[];
   /** Brush: when the last sample was taken, for the speed that sets it. */
@@ -3670,6 +3674,9 @@ interface HandleDrag {
   /** Words set in lines: a side pulled gives them that much room, and they
    * wrap again, rather than being squashed into it. */
   text?: TextSpec;
+  /** A plain box, ellipse or frame: both its sides go to whole pixels with its
+   * proportions kept, where a picture's or a drawing's are kept exactly. */
+  boxy?: boolean;
   /** Lines the dragged corner can catch on, as for a move. */
   snapX?: number[];
   snapY?: number[];
@@ -3921,6 +3928,22 @@ const PRESET_FAMILIES: Record<"Adjustment" | "Filter", string[][]> = {
   ],
 };
 
+/** A level or upright rule given another width, its middle moved to where that
+ * width fills whole pixels, if it filled them before: between two rows for an
+ * even one and along the middle of a row for an odd. */
+let ruleAt: [number, number] | null = null;
+function ruleOnPixels(shape: VectorShape, was: number, width: number): { shape?: VectorShape } {
+  if (typeof shape !== "object" || !("Path" in shape) || !Number.isInteger(was) || !Number.isInteger(width) || was % 2 === width % 2) return {};
+  const { points, closed, handles } = shape.Path;
+  if (closed || points.length !== 2 || (handles ?? []).some((h) => h.some((v) => v !== 0))) return {};
+  const [[ax, ay], [bx, by]] = points;
+  const by2 = width % 2 === 1 ? 0.5 : -0.5;
+  // (Where it stands on the page, `ruleAt`, says whether it filled them.)
+  const filled = (v: number) => Math.abs(v - Math.round(v - (was % 2) / 2) - (was % 2) / 2) < 1e-3;
+  if (!ruleAt || !filled(ay === by ? ruleAt[1] : ruleAt[0])) return {};
+  const moved = ay === by ? points.map(([x, y]) => [x, y + by2]) : ax === bx ? points.map(([x, y]) => [x + by2, y]) : null;
+  return moved ? { shape: { Path: { ...shape.Path, points: moved as [number, number][] } } } : {};
+}
 /** The panel's button each of these presses, for words. */
 const WORD_STYLES: Record<string, string> = { "mod+b": "Bold", "mod+i": "Italic", "mod+u": "Underline" };
 /** A line across a menu. */
@@ -4034,7 +4057,7 @@ const NEEDS_A_LAYER = new Set([
   "cut", "copy", "delete",
   "duplicate", "instance", "copy-style", "paste-style", "same-fill", "same-stroke", "same-kind",
   "pick-from-layer", "pick-layer-mask", "group", "ungroup", "bring-front", "bring-forward",
-  "send-backward", "send-back", "flip-h", "flip-v", "square-corners", "mask-rect",
+  "send-backward", "send-back", "flip-h", "flip-v", "mirror-right", "mirror-below", "divide", "square-corners", "mask-rect",
   "mask-ellipse", "mask-linear", "mask-radial", "mask-from-picked", "hide-picked",
   "mask-remove", "clip", "keep-style", "join-paths", "cut-path", "offset-path",
   "simplify-path", "repeat", "blend-shapes", "text-to-shapes", "outline-stroke",
@@ -4341,6 +4364,8 @@ export function App() {
    * that point counts as saved again, which is what a person means by
    * it. */
   const [savedAt, setSavedAt] = useState(0);
+  /** How many times this has been saved, for each to be said. */
+  const [savesMade, setSavesMade] = useState(0);
   /** The line being drawn along something level, in host coordinates. */
   const levelRef = useRef<[number, number, number, number] | null>(null);
   const [levelLine, setLevelLine] = useState<
@@ -4706,8 +4731,11 @@ export function App() {
   const erasing = tool === "Eraser";
   /** The layers picked, as they are at a press. */
   const pickedNow = useRef<NodeId[]>([]);
+  /** The line last picked or drawn, whose width and dashes the next has: each
+   * rule of a table was four pixels wide again. */
+  const lineHeld = useRef<Stroke | null>(null);
   /** The digit pressed last with Move in hand, for two to be one number. */
-  const digitPressed = useRef<{ digit: string; at: number } | null>(null);
+  const digitPressed = useRef<{ digit: string; at: number; of: string } | null>(null);
   const painting = tool === "Paint" || tool === "Eraser";
   const cloning = tool === "Clone" || tool === "Heal";
   // A tool picked on the rail leaves the rail where it was: picking Crop
@@ -7653,6 +7681,10 @@ export function App() {
     // of tool, it was picked in the text's place and no box opened.
     if (tool === "Pen" && penPoints.length >= 2) finishPath(false);
     bumpShapeCount();
+    // On a whole pixel, or on the grid where one shows, as a box drawn is: what
+    // was lined up with it after had grey edges.
+    const cell = gridShows(view.zoom) ? grid : 1;
+    [x, y] = [Math.round(x / cell) * cell, Math.round(y / cell) * cell];
     const place = placeAt(x, y);
     const before = new Set((JSON.parse(session.layers_json()) as LayerInfo[]).map((l) => l.id));
     // Words pasted with their looks keep them, as in a block being typed.
@@ -8307,11 +8339,16 @@ export function App() {
           if (ids.length > 0) {
             e.preventDefault();
             const last = digitPressed.current;
-            const two = last && e.timeStamp - last.at < 600;
+            const two = last && e.timeStamp - last.at < 600 && last.of === ids.join();
             const opacity = two ? Number(last.digit + pressed) / 100 : pressed === "0" ? 1 : Number(pressed) / 10;
-            digitPressed.current = two ? null : { digit: pressed, at: e.timeStamp };
+            digitPressed.current = two ? null : { digit: pressed, at: e.timeStamp, of: ids.join() };
             const cmds: Command[] = ids.map((id) => ({ SetOpacity: { id, opacity } }));
             run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
+            // The two are one number, and one step.
+            if (two) {
+              session.merge_last();
+              refresh(session);
+            }
           }
         }
         // Brackets resize the brush, as they do everywhere else. By a
@@ -11211,7 +11248,10 @@ export function App() {
       // eight pixels, a finger a little off threw the frame away or moved
       // all of it.
       const edges = cropEdgesAt(hx, hy, e.pointerType === "touch" ? 18 : 8);
-      if (edges) {
+      // (One that is all of the page has nowhere to be moved to: a drag in it
+      // is a crop begun. A photograph held to its own ratio lost the first.)
+      const all = wholePage().every((v, i) => Math.abs(v - cropNow.current![i]) < 0.5);
+      if (edges && !(all && edges.l && edges.r)) {
         cropEditRef.current = { edges, from: [x, y], frame0: cropNow.current };
         (e.target as Element).setPointerCapture(e.pointerId);
         return;
@@ -11452,7 +11492,7 @@ export function App() {
                   Vector: {
                     ...k.Vector,
                     stroke: k.Vector.stroke
-                      ? { ...k.Vector.stroke, color: ink }
+                      ? { ...k.Vector.stroke, color: ink, gradient: null }
                       : {
                           color: ink,
                           width: 4,
@@ -11979,6 +12019,35 @@ export function App() {
       setTool("Move");
       return;
     }
+    // Pressed inside what is picked out, with a layer in hand: the drag takes
+    // that part of it off and carries it, as Photoshop's Move does (`float`,
+    // once it goes anywhere). Of a layer all inside, the layer and the region.
+    if (tool === "Move" && !(e.ctrlKey || e.metaKey) && aboutRegion() && !selectedLocked() && session.selection_covers(x, y)) {
+      const over = session.hit_test_near(x, y, 0);
+      // A spot just healed or an adjustment just laid is still the one picked,
+      // and has no box to carry: the photograph under it is what is meant.
+      // (All of that went, and left the region where it was.)
+      const loose = session.reaches_page(selected!) || layerAt(selected!)?.kind === "clone";
+      const under = over === undefined || !loose ? null : (pickedAround(over) ?? pressTakes(over));
+      const id = under !== null && layerAt(under)?.kind !== "artboard" && !heldByLock(under) ? under : selected!;
+      const cuts = !session.reaches_page(id) && session.region_cuts(id);
+      const was = JSON.parse(session.selection_json()) as Mask | null;
+      const onIt = over !== undefined && (over === id || pickedAround(over as NodeId) === id);
+      if (was && regionMoved(was, 0, 0) && (onIt || (cuts && !e.shiftKey))) {
+        drag.carries = { id, was, cuts, copy: e.altKey };
+        drag.target = id;
+        drag.t0 = toTransform(session.transform_of(id));
+        drag.moving = [{ id, t0: drag.t0 }];
+        const box = extentOf(antRings.flat());
+        if (box) {
+          drag.b0 = box;
+          [drag.snapX, drag.snapY] = snapTargets([id]);
+        }
+        toolDragRef.current = drag;
+        (e.target as Element).setPointerCapture(e.pointerId);
+        return;
+      }
+    }
     if (tool === "Move") {
       const hit = session.hit_test_near(x, y, LINE_REACH / view.zoom);
       // The bare ground of a frame with something in it, not picked yet, is
@@ -12072,6 +12141,7 @@ export function App() {
           drag.duplicated = true;
           copies.forEach((copy, i) => madeOver(session, copy as NodeId, copyOf[i] ?? null, copyOf));
           drag.copiedFrom = [target, ...copyOf.filter((id) => id !== target)];
+          copyMade(copies as NodeId[], copyOf);
           target = copies[Math.max(0, copyOf.indexOf(target))];
           together = copies.length > 1 ? boxedOnly(copies) : copies;
           setMultiSel(copies.length > 1 ? copies : []);
@@ -12789,6 +12859,28 @@ export function App() {
       // layers', in document space, before the delta is carried into the
       // layer's own space. Ctrl (or Cmd) drags free of it.
       let [mx, my] = [drag.lastX - drag.startX, drag.lastY - drag.startY];
+      // And one inside what is picked out, which takes it off its layer.
+      if (drag.carries && !drag.moved && session) {
+        if (Math.hypot(mx, my) * view.zoom < 3) return;
+        const { id, cuts, copy } = drag.carries;
+        if (cuts || copy) {
+          try {
+            const made = Array.from(copy ? session.duplicate_region(id) : session.float_region(id)) as NodeId[];
+            drag.duplicated = true;
+            drag.copiedFrom = [id];
+            drag.target = made[0];
+            drag.moving = made.map((m) => ({ id: m, t0: toTransform(session.transform_of(m)) }));
+            made.forEach((m) => madeOver(session, m, id));
+            setSelected(made[0]);
+            setMultiSel([]);
+            refresh(session);
+          } catch (err) {
+            toolDragRef.current = null;
+            alert(`Move: ${said(err)}`);
+            return;
+          }
+        }
+      }
       // A press with shift is a click till it has gone somewhere.
       if (drag.shifted && !drag.moved && Math.hypot(mx, my) * view.zoom < 4) return;
       // Shift holds it to the way it has gone furthest.
@@ -12859,6 +12951,9 @@ export function App() {
       // The delta is in document space; each layer wants it in its own
       // parent's, which differ once groups turn or scale.
       const moves = translateAll(drag.moving ?? [], mx, my);
+      // The region goes with what it holds.
+      const region = drag.carries && regionMoved(drag.carries.was, mx, my);
+      if (region && moves.length > 0) moves.push({ SetSelection: { selection: region } });
       if (moves.length > 0) {
         drag.moved = true;
         preview(moves.length === 1 ? moves[0] : { Batch: moves });
@@ -12869,6 +12964,7 @@ export function App() {
         const back: Command[] = (drag.moving ?? []).map(({ id, t0 }) => ({
           SetTransform: { id, transform: t0 },
         }));
+        if (drag.carries) back.push({ SetSelection: { selection: drag.carries.was } });
         if (back.length > 0) preview(back.length === 1 ? back[0] : { Batch: back });
       }
     }
@@ -13259,6 +13355,16 @@ export function App() {
         // original.
         session.cancel_preview();
         dropCopies(drag);
+      } else if (drag.carries && !drag.moved && e?.shiftKey) {
+        // A click with shift on the one picked: out again.
+        setSelected(null);
+      } else if (drag.carries && !drag.moved) {
+        // Let go of where it was pressed: a click, which picks as any does.
+        const under = session.hit_test_near(drag.startX, drag.startY, LINE_REACH / view.zoom);
+        if (under !== undefined && !heldByLock(under as NodeId)) {
+          setSelected(pickedAround(under as NodeId) ?? pressTakes(under as NodeId));
+          setMultiSel([]);
+        }
       } else if (drag.shifted?.out && !drag.moved) {
         // Out again. The primary can go too, and the next one picked takes
         // its place, so a selection can be whittled down to any of its
@@ -13495,8 +13601,21 @@ export function App() {
       // A line is the drag itself, from end to end, rather than the box
       // around it — and it is stroked, since an open line has no inside.
       default: {
-        const [ax, ay] = [drag.startX - x0, drag.startY - y0];
-        const [bx, by] = [drag.lastX - x0, drag.lastY - y0];
+        let [ax, ay] = [drag.startX - x0, drag.startY - y0];
+        let [bx, by] = [drag.lastX - x0, drag.lastY - y0];
+        const width = lineHeld.current?.width ?? 4;
+        // Level or upright, on whole pixels all along: between two, a rule a
+        // pixel wide was two at half its strength. (Not where an end caught a
+        // point, which it is to meet.)
+        const caught = (v: number) => Math.abs(v * 2 - Math.round(v * 2)) < 1e-4;
+        const onRow = (v: number) => Math.round(v) + (Number.isInteger(width) && width % 2 === 1 ? 0.5 : 0);
+        if (Math.abs(by - ay) < 0.75 && !caught(drag.startY) && !caught(drag.lastY)) {
+          ay = by = onRow(drag.startY) - y0;
+          [ax, bx] = [Math.round(drag.startX) - x0, Math.round(drag.lastX) - x0];
+        } else if (Math.abs(bx - ax) < 0.75 && !caught(drag.startX) && !caught(drag.lastX)) {
+          ax = bx = onRow(drag.startX) - x0;
+          [ay, by] = [Math.round(drag.startY) - y0, Math.round(drag.lastY) - y0];
+        }
         shape = path(
           [
             [ax, ay],
@@ -13508,10 +13627,10 @@ export function App() {
           fill: null,
           stroke: {
             color: ink,
-            width: 4,
+            width,
             widths: [],
-            dash: [],
-            cap: "Round",
+            dash: lineHeld.current?.dash ?? [],
+            cap: lineHeld.current?.cap ?? "Round",
             join: "Round",
             start_marker: "None",
             end_marker: "None",
@@ -13682,7 +13801,11 @@ export function App() {
       selectedLayer?.kind === "artboard" || selectedLayer?.kind === "text"
         ? (JSON.parse(session.kind_json(selected)) as NodeKind)
         : null;
+    const boxy =
+      selectedLayer?.kind === "artboard" ||
+      (selectedLayer?.kind === "vector" && /^\{"Vector":\{"shape":\{"(Rect|Ellipse)"/.test(session.kind_json(selected)));
     handleDragRef.current = {
+      boxy,
       corner,
       id: selected,
       t0: toTransform(session.transform_of(selected)),
@@ -13895,12 +14018,33 @@ export function App() {
       setGuides((g) => (g.x[0] === best.g.x[0] && g.y[0] === best.g.y[0] ? g : best.g));
       return best.k;
     };
-    const locked = (cx: number, cy: number) => {
+    const locked = (cx: number, cy: number): [number, number] => {
       // With neither axis caught, the diagonal decides; a caught axis is
       // exact — the corner is on that line and the other side follows
       // from the shape.
       const along = ((cx - fx) * sgnX * w0 + (cy - fy) * sgnY * h0) / (w0 * w0 + h0 * h0);
-      return Math.max(leastK, onCaught() ?? cornerCaught(along) ?? along);
+      const line = onCaught() ?? cornerCaught(along);
+      if (line !== null) return [Math.max(leastK, line), Math.max(leastK, line)];
+      if (drag.boxy) return [Math.max(leastK, onWhole(along, true)), Math.max(leastK, onWhole(along, false))];
+      // The longer side on whole pixels, and the other as it comes.
+      const k = Math.max(leastK, onWhole(along, w0 * unitX >= h0 * unitY));
+      return [k, k];
+    };
+    /** How far along an axis of the box its pulled side goes to lie on a whole
+     * pixel of the page, as a side drawn does: pulled at any zoom but 100%, a
+     * box came to 261.19 across, soft down both sides in every export. Ctrl
+     * (at a corner; at a side it leans) lets it lie anywhere; one turned
+     * aslant lies on none. */
+    const onWhole = (k: number, level: boolean): number => {
+      if (!pageOf || e.ctrlKey || e.metaKey || drag.text) return k;
+      const [mx, my] = [(x0 + x1) / 2, (y0 + y1) / 2];
+      const from = level ? pageOf(fx, my) : pageOf(mx, fy);
+      const edge = level ? pageOf(west ? x0 : x1, my) : pageOf(mx, north ? y0 : y1);
+      const d = [edge[0] - from[0], edge[1] - from[1]];
+      const i = Math.abs(d[0]) >= Math.abs(d[1]) ? 0 : 1;
+      if (Math.abs(d[1 - i]) > 1e-3 || Math.abs(d[i]) < 1e-3) return k;
+      const on = (Math.round(from[i] + k * d[i]) - from[i]) / d[i];
+      return Number.isFinite(on) && Math.abs(on * d[i]) >= 0.5 && on > 0 ? on : k;
     };
     // A side moves one axis and leaves the other be, the way a side
     // handle does everywhere; only a corner keeps the proportions.
@@ -13940,22 +14084,25 @@ export function App() {
       setGuides((g) => (g.x[0] === shown.x[0] && g.y[0] === shown.y[0] ? g : shown));
       return Math.max(across ? leastX / w0 : leastY / h0, k);
     })();
+    // Where nothing has caught it, each side pulled on a whole pixel.
+    const kAcross = () => (caught[0] ? spanX(lx) / w0 : onWhole(spanX(lx) / w0, true));
+    const kDown = () => (caught[1] ? spanY(ly) / h0 : onWhole(spanY(ly) / h0, false));
     if (drag.frame && !skew) {
       // The frame becomes the dragged rectangle instead of being scaled
       // into it, and the engine moves what is inside by how each layer is
       // pinned. Its own box always starts at (0, 0), so pulling the west
       // or north edge moves the frame's origin, which the engine takes up
       // in the frame's transform.
-      const s = free ? 0 : locked(lx, ly);
+      const s = free ? [0, 0] : locked(lx, ly);
       const grip = e.altKey ? 2.0 : 1.0;
       let [w, h] = free
         ? [
             // A side caught by a line ends on it, as any layer's does: a
             // frame's alone ran past every one.
-            ((across ? sideOnLine : null) ?? spanX(lx) / w0) * w0 * grip,
-            ((along ? sideOnLine : null) ?? spanY(ly) / h0) * h0 * grip,
+            ((across ? sideOnLine : null) ?? kAcross()) * w0 * grip,
+            ((along ? sideOnLine : null) ?? kDown()) * h0 * grip,
           ]
-        : [w0 * s * grip, h0 * s * grip];
+        : [w0 * s[0] * grip, h0 * s[1] * grip];
       if (along) w = x1 - x0;
       if (across) h = y1 - y0;
       let [ox, oy] = e.altKey
@@ -13987,31 +14134,45 @@ export function App() {
         M = { a: 1, b: k, c: 0, d: 1, e: 0, f: -k * fx };
       }
     } else {
-      const s = free ? 0 : locked(lx, ly);
-      const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? spanX(lx) / w0 : s;
-      const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? spanY(ly) / h0 : s;
+      const s = free ? [0, 0] : locked(lx, ly);
+      const sx = along ? 1 : free ? (across ? sideOnLine : null) ?? kAcross() : s[0];
+      const sy = across ? 1 : free ? (along ? sideOnLine : null) ?? kDown() : s[1];
       // A scale (sx, sy) about (fx, fy).
       M = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * fx, f: (1 - sy) * fy };
     }
 
+    // Each step is worked out from the layers as they were: one pulled
+    // unevenly had been given a size, and the next, even again (shift let go,
+    // or both sides come to the same), scaled that.
+    session.cancel_preview();
     if (drag.many) {
       // One change, written in the document, put back into each layer's
       // own space: T' = P⁻¹ . M . P . T0. That is what carries a scale
       // of the box round everything into a layer that is turned, or
       // sits inside a group that is.
-      const cmds = drag.many.map((m) => ({
-        SetTransform: {
-          id: m.id,
-          transform: composeT(m.pinv, composeT(M, composeT(m.p, m.t0))),
-        },
-      }));
+      const uneven = free && !skew && Math.abs(M.a - M.d) > 1e-6;
+      const cmds = drag.many.map((m): Command => {
+        const transform = composeT(m.pinv, composeT(M, composeT(m.p, m.t0)));
+        // (A box among them keeps its border, as one pulled alone does.)
+        const given = uneven && session.resized(m.id, JSON.stringify(transform), true);
+        return given ? (JSON.parse(given) as Command) : { SetTransform: { id: m.id, transform } };
+      });
       preview(cmds.length === 1 ? cmds[0] : { Batch: cmds });
       return;
     }
     // T' = T0 . M, composed in the layer's own space.
-    preview({
-      SetTransform: { id: drag.id, transform: composeT(t, M) },
-    });
+    const scaled = composeT(t, M);
+    // Pulled more one way than the other, a box is given the size. (Not by a
+    // corner that keeps the shape, whose sides come a hair apart on whole
+    // pixels: its border was scaled at one place and kept at the next.)
+    if (free && !skew && Math.abs(M.a - M.d) > 1e-6) {
+      const given = session.resized(drag.id, JSON.stringify(scaled), false);
+      if (given) {
+        preview(JSON.parse(given) as Command);
+        return;
+      }
+    }
+    preview({ SetTransform: { id: drag.id, transform: scaled } });
   };
 
   /** Give a frame a new size (and, from a west or north edge, a new
@@ -15880,6 +16041,9 @@ export function App() {
    * made a field nobody could see or type into. */
   const startRename = (l: { id: NodeId; name: string }) => {
     setPanelOpen(true);
+    // (Hidden with the tools, the name box had no one to type in it: the
+    // letters picked tools, and Backspace took the layer.)
+    setPanelsAway(false);
     // Its row shown, where the name box is: inside a folded group or
     // hidden by a search, the rename had no box to end it, and every row
     // drag was refused while it stood.
@@ -16645,7 +16809,10 @@ export function App() {
       }
       // The one layer picked is named wherever the keys are: a layer
       // picked on the canvas could not be, short of finding its row.
-      if (!typing && e.key === "F2" && !aWindowIsUp() && selectionSet.length === 1 && !e.repeat) {
+      // (From a number's box as well, which has no use for it: the name typed
+      // went in there.)
+      const inNumber = e.target instanceof HTMLInputElement && !!e.target.closest(".layer-props, .options-bar");
+      if ((!typing || inNumber) && e.key === "F2" && !aWindowIsUp() && selectionSet.length === 1 && !e.repeat) {
         const at = e.target instanceof Element ? e.target : null;
         const one = layerAt(selectionSet[0]);
         if (one && !at?.closest(".layer-list, .comps, .palette, [role='menu']")) {
@@ -16931,6 +17098,37 @@ export function App() {
           return;
         }
       }
+      // And with Move, what is picked out of a layer, off it and along with
+      // the region, as a drag from inside it does: the whole photograph went,
+      // and after a drag the region was left behind, for the next to cut by.
+      if (tool === "Move" && aboutRegion() && !selectedLocked() && !e.ctrlKey && !e.metaKey && !session.reaches_page(selected!) && layerAt(selected!)?.kind !== "clone") {
+        const was = JSON.parse(session.selection_json()) as Mask | null;
+        const k = e.shiftKey ? prefs.nudgeBig : prefs.nudge;
+        const region = was && regionMoved(was, step[0] * k, step[1] * k);
+        const cuts = region && session.region_cuts(selected!);
+        if (region && (cuts || session.region_over(selected!))) {
+          e.preventDefault();
+          try {
+            const made = cuts ? (Array.from(session.float_region(selected!)) as NodeId[]) : [selected!];
+            made.forEach((m) => cuts && madeOver(session, m, selected!));
+            const moves = translateAll(
+              made.map((m) => ({ id: m, t0: toTransform(session.transform_of(m)) })),
+              step[0] * k,
+              step[1] * k,
+            );
+            sendCommand(session, { Batch: [...moves, { SetSelection: { selection: region } }] });
+            if (cuts) {
+              session.merge_last();
+              setSelected(made[0]);
+              setMultiSel([]);
+            }
+            refresh(session);
+          } catch (err) {
+            alert(`Move: ${said(err)}`);
+          }
+          return;
+        }
+      }
       // With nothing picked they move the view: zoomed in, nothing on the
       // keyboard did.
       if (selectionSet.length === 0) {
@@ -17025,6 +17223,33 @@ export function App() {
       refresh(session);
     } catch (err) {
       alert(`Combine: ${said(err)}`);
+    }
+  };
+
+  /** The picked shapes cut up where they cross, each piece its own shape. */
+  const divideSelection = () => {
+    if (!session || selectionSet.length < 2) return;
+    const refused = session.takes_none("combine", new Float64Array(selectionSet));
+    if (!refused && !copiesAllow(showingOf(selectionSet), "dividing", divideSelection)) return;
+    try {
+      const made = Array.from(session.divide_nodes(new Float64Array(selectionSet))) as NodeId[];
+      setSelected(made[made.length - 1] ?? null);
+      setMultiSel(made);
+      refresh(session);
+    } catch (err) {
+      alert(`Divide: ${said(err)}`);
+    }
+  };
+  /** The other half: a mirrored copy of what is picked, edge to edge. */
+  const mirrorCopy = (across: boolean) => {
+    if (!session || selectionSet.length === 0) return;
+    try {
+      const made = Array.from(session.mirror_copies(new Float64Array(selectionSet), across)) as NodeId[];
+      setSelected(made[0] ?? null);
+      setMultiSel(made.length > 1 ? made : []);
+      refresh(session);
+    } catch (err) {
+      alert(`Mirrored copy: ${said(err)}`);
     }
   };
 
@@ -18818,6 +19043,17 @@ export function App() {
       selectedKind = null;
     }
   }
+  // The line picked, for the next to be like it, and where it stands.
+  ruleAt = null;
+  if (session && selected !== null && selectedKind && typeof selectedKind === "object" && "Vector" in selectedKind) {
+    const { shape, fill, stroke } = selectedKind.Vector;
+    if (!fill && stroke && typeof shape === "object" && "Path" in shape && !shape.Path.closed && shape.Path.points.length === 2) {
+      if (!stroke.gradient) lineHeld.current = stroke;
+      const t = composeT(toTransform(session.parent_space_of(selected)), toTransform(session.transform_of(selected)));
+      const [x, y] = shape.Path.points[0];
+      if (t.a === 1 && t.d === 1 && t.b === 0 && t.c === 0) ruleAt = [x + t.e, y + t.f];
+    }
+  }
   /** Whether the picked layer's mask is what is in hand (`maskHeld`). */
   const maskInHand = maskHeld !== null && maskHeld === selected && selectedMask !== null;
   /** The space the picked layer's mask is written in, for drawing it:
@@ -18978,7 +19214,7 @@ export function App() {
         // Each shape keeps its own see-through, as the panel's wells keep
         // it: a palette colour made every half see-through shape solid.
         if (!v.fill && !v.gradient && v.stroke) {
-          return [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: withAlphaOf(colour, v.stroke.color) } } } } }];
+          return [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: withAlphaOf(colour, v.stroke.color), gradient: null } } } } }];
         }
         return [{ SetKind: { id, kind: { Vector: { ...v, fill: withAlphaOf(colour, v.fill), gradient: null } } } }];
       }
@@ -19039,7 +19275,7 @@ export function App() {
         if (typeof k !== "object") continue;
         if ("Vector" in k) {
           if (k.Vector.fill && !k.Vector.gradient) add(k.Vector.fill, id, "fill");
-          if (k.Vector.stroke) add(k.Vector.stroke.color, id, "stroke");
+          if (k.Vector.stroke && !k.Vector.stroke.gradient) add(k.Vector.stroke.color, id, "stroke");
         } else if ("Text" in k) add(k.Text.fill, id, "text");
       } catch {
         /* gone since the list was read */
@@ -19223,7 +19459,11 @@ export function App() {
       const parent = toTransform(session.parent_space_of(id));
       const back = invertT(parent);
       const own = toTransform(session.transform_of(id));
-      return back ? [{ SetTransform: { id, transform: composeT(back, composeT(by, composeT(parent, own))) } }] : [];
+      if (!back) return [];
+      const transform = composeT(back, composeT(by, composeT(parent, own)));
+      // (A box among them keeps its border, as one given a width alone does.)
+      const given = by.a !== by.d && session.resized(id, JSON.stringify(transform), true);
+      return [given ? (JSON.parse(given) as Command) : { SetTransform: { id, transform } }];
     });
     run({ Batch: cmds });
   };
@@ -19326,6 +19566,12 @@ export function App() {
       }
       const stretch: Transform = { a: sx, b: 0, c: 0, d: sy, e: (1 - sx) * x, f: (1 - sy) * y };
       const scaled: Command = { SetTransform: { id: selected, transform: composeT(back, composeT(stretch, placed)) } };
+      // A box made wider keeps its border and its corners.
+      const given = sx !== sy ? session.resized(selected, JSON.stringify(scaled.SetTransform.transform), true) : undefined;
+      if (given) {
+        run(JSON.parse(given) as Command);
+        return;
+      }
       if (selectedLayer?.kind !== "text" || sx !== sy) {
         run(scaled);
         return;
@@ -19353,6 +19599,16 @@ export function App() {
     });
   };
 
+  /** The copies made this visit, each with what it is one of and how many
+   * were made with it: all of them, so that one come back to by undoing
+   * the next still goes on as far as it went. */
+  const copiedLast = useRef<{ of: WasmSession; made: Map<NodeId, { from: NodeId; with: number }> } | null>(null);
+  const copyMade = (copies: NodeId[], from: NodeId[]) => {
+    if (!session) return;
+    if (copiedLast.current?.of !== session) copiedLast.current = { of: session, made: new Map() };
+    const { made } = copiedLast.current;
+    copies.forEach((copy, i) => made.set(copy, { from: from[i], with: copies.length }));
+  };
   /** Copy the selected layer and its contents, and select the copy — the
    * copy is what you want to move next. */
   const duplicateSelected = () => {
@@ -19383,9 +19639,35 @@ export function App() {
     // Pages go after the last of them, and the rest move along.
     if (copyPages(ids)) return;
     try {
+      // Of the copies made last, moved since: as far on again, as a copy
+      // dragged off and another asked for is anywhere. They went twelve
+      // pixels off whatever the last had gone.
+      const made = copiedLast.current?.of === session ? copiedLast.current.made : null;
+      const first = made?.get(ids[0]);
+      const again = first && ids.every((id) => made!.get(id)?.with === ids.length);
+      const at = (id: NodeId): [number, number, NodeId] | null => {
+        const l = layerAt(id);
+        if (!l) return null;
+        const t = session.transform_of(id);
+        return [t[4], t[5], l.parent as NodeId];
+      };
+      const [a, b] = again ? [at(ids[0]), at(first.from)] : [null, null];
+      const on = a && b && a[2] === b[2] && (a[0] !== b[0] || a[1] !== b[1]) ? [a[0] - b[0], a[1] - b[1]] : null;
       const copies = Array.from(
-        session.duplicate_nodes(new Float64Array(ids), !inPlace),
+        session.duplicate_nodes(new Float64Array(ids), !inPlace && !on),
       ) as NodeId[];
+      copyMade(copies, ids);
+      if (on) {
+        session.apply(
+          commandJson({
+            Batch: copies.map((id) => {
+              const t = toTransform(session.transform_of(id));
+              return { SetTransform: { id, transform: { ...t, e: t.e + on[0], f: t.f + on[1] } } };
+            }),
+          }),
+        );
+        session.merge_last();
+      }
       // The copies are what is picked afterwards, all of them: a
       // duplicate is usually about to be moved somewhere.
       for (const copy of copies) madeOver(session, copy, selected, selectionSet);
@@ -19575,7 +19857,9 @@ export function App() {
   const shownSteps = historyWindow(history.past.length, history.future.length);
   /** What was just done, for who listens to the screen: a step, one taken
    * back or put back. Nothing on the page says any of it but the picture. */
-  const [stepSaid, setStepSaid] = useState("");
+  const [stepSaid, sayStep] = useState({ text: "", times: 0 });
+  // (The same again is said again: a reader hears only what changes.)
+  const setStepSaid = (text: string) => sayStep((was) => ({ text, times: was.times + 1 }));
   const stepsWere = useRef({ session, past: history.past.length, future: history.future.length, last: history.past.at(-1), next: history.future[0] });
   useEffect(() => {
     const was = stepsWere.current;
@@ -19587,12 +19871,9 @@ export function App() {
     else if (now.future < was.future && now.past > was.past && now.future + now.past === was.future + was.past && now.last === was.next) setStepSaid(`Redone: ${now.last ?? "a step"}`);
     else if (now.last) setStepSaid(now.last);
   });
-  const savesHeard = useRef({ session, savedAt });
   useEffect(() => {
-    const was = savesHeard.current;
-    savesHeard.current = { session, savedAt };
-    if (was.session === session && was.savedAt !== savedAt && savedAt >= 0) setStepSaid("Saved");
-  }, [session, savedAt]);
+    if (savesMade > 0) setStepSaid("Saved");
+  }, [savesMade]);
   const historyNow = useRef(history);
   historyNow.current = history;
   /** The history row a press began on, for the click that ends it. */
@@ -19827,7 +20108,7 @@ export function App() {
             return withAlphaOf(next, theirs);
           };
           if (fill) return v.fill && !v.gradient ? [{ SetKind: { id, kind: { Vector: { ...v, fill: own(b.fill!, v.fill) } } } }] : [];
-          return v.stroke
+          return v.stroke && !v.stroke.gradient
             ? [{ SetKind: { id, kind: { Vector: { ...v, stroke: { ...v.stroke, color: own(b.stroke!.color, v.stroke.color) } } } } }]
             : [];
         });
@@ -20445,6 +20726,7 @@ export function App() {
       docFile.current = { handle, stamp };
       if (fresh) setDocName(handle.name.replace(/\.chitra$/i, "") || "untitled");
       setSavedAt(written);
+      setSavesMade((n) => n + 1);
       setSaveTick((t) => t + 1);
     } catch (err) {
       alert(`Save failed: ${said(err)}`);
@@ -20463,6 +20745,7 @@ export function App() {
       () => fileOf(session),
     );
     if (written) savedOnce.current.add(session);
+    if (written) setSavesMade((n) => n + 1);
     if (written && session === liveSession.current) setSavedAt(at);
   };
   /** Save somewhere else, and carry on there. Only where there is a
@@ -21665,6 +21948,8 @@ export function App() {
             }
           }
           if (kind === "psd" || kind === "picture" || kind === "svg") {
+            // A picture in ink, opened, brings the profile of its press.
+            setHasIcc(session.has_cmyk_profile);
             const notes = JSON.parse(session.import_notes()) as string[];
             const drawn =
               kind === "psd"
@@ -24009,6 +24294,8 @@ export function App() {
         sub("transform", "flipH", "Transform", [
           item("flip-h", "flipH", "Flip horizontal", () => flipSelection(true)),
           item("flip-v", "flipV", "Flip vertical", () => flipSelection(false)),
+          item("mirror-right", "flipH", "Mirrored copy to the right", () => mirrorCopy(true)),
+          item("mirror-below", "flipV", "Mirrored copy below", () => mirrorCopy(false)),
           SEP,
           // A picture whose corners were dragged into perspective, put
           // square again.
@@ -24069,7 +24356,7 @@ export function App() {
           "Combine shapes",
           BOOLEAN_BUTTONS.map(([op, icon, label]) =>
             item(`combine-${op}`, icon, label, () => combineSelection(op)),
-          ),
+          ).concat(item("divide", "exclude", "Divide where they cross", divideSelection)),
         ),
         sub("path", "node", "Path", [
           item("join-paths", "node", "Join paths", joinPaths),
@@ -24409,6 +24696,7 @@ export function App() {
       "align-distribute-v": selectionSet.length < (prefs.alignTo === "page" ? 2 : 3),
       "square-corners": !selCorners?.moved,
       ...Object.fromEntries(BOOLEAN_BUTTONS.map(([op]) => [`combine-${op}`, selectionSet.length < 2])),
+      divide: selectionSet.length < 2,
     });
   }
   {
@@ -25742,6 +26030,7 @@ export function App() {
           share={canShareFiles() ? (files) => shareFiles(fileName(), files) : undefined}
           hasRegion={antRings.length > 0}
           pickedIds={() => selectionSet}
+          pickedName={selectionSet.length === 1 ? (layerAt(selectionSet[0])?.name ?? null) : null}
           pickedWorksUnder={() => selectionSet.length > 0 && selectionSet.every((id) => worksOnWhatIsUnder(id))}
           selectionBounds={() => {
             // A region is what leaves when there is one, so the box the
@@ -25841,7 +26130,7 @@ export function App() {
         />
       )}
       <div className="said-only" role="status" aria-label="Last step" aria-live="polite">
-        {stepSaid}
+        {stepSaid.text + (stepSaid.times % 2 ? "" : "\u00a0")}
       </div>
       <div className={panelsAway ? "workspace bare" : "workspace"}>
         <nav
@@ -28925,6 +29214,10 @@ export function App() {
                           prev.includes(l.id) ? prev.filter((id) => id !== l.id) : [...prev, l.id],
                         );
                       }
+                    } else if (l.id === selected && multiSel.length === 0 && l.kind === "text" && !l.locked) {
+                      // Picked already, it is its words that are wanted.
+                      enterText.current = l.id as NodeId;
+                      settledAgain();
                     } else {
                       setSelected(l.id);
                       setMultiSel([]);
@@ -30329,7 +30622,8 @@ const keyHelp = (
         [shifted("Clone"), "Heal — the same, laid down in the colour of the place it lands"],
         ["Alt-click (clone, heal)", "Set the place to clone from"],
         ["[  ]", "Thinner, thicker brush"],
-        ["1 to 9, 0", "With a brush in hand, its opacity: 10 to 90%, and all of it"],
+        ["1 to 9, 0", "With a brush in hand, its opacity: 10 to 90%, and all of it. With Move, the picked layers’: 4 and 5 together are 45%"],
+        ["Enter", "On a picked block of text, into its words"],
         ["Alt-click (Paint)", "Take the colour under the brush"],
         ["Shift-click (brush)", "Paint a straight line on from the last stroke"],
         [k("Text"), "Text"],
@@ -30369,6 +30663,7 @@ const keyHelp = (
       ["Shift-click with the pen", "Hold the segment to 45°"],
       ["Ctrl while dragging", "Ignore the snapping"],
       ["Alt-drag", "Leave the original and carry a copy"],
+      ["Drag inside a selection", "With Move, take that part of the picked layer and carry it (with Alt, a copy of it)"],
       [
         "Arrow keys",
         nudge[0] === 1 && nudge[1] === 10
@@ -30641,6 +30936,8 @@ function NewDocDialog({
   // (Told by a preset, or by the resolution typed.)
   const forPaper = (u: Units) => (u !== "px" && startDpi === 72 ? 300 : startDpi);
   const dpiTold = useRef(false);
+  /** Or by a size typed as it is on paper, until one is typed in pixels. */
+  const dpiOnPaper = useRef(false);
   const [dpi, setDpi] = useState(forPaper(startUnits));
   const [mode, setMode] = useState("rgb");
   // What the size is typed in: the units things are measured in, or others
@@ -30691,7 +30988,12 @@ function NewDocDialog({
         value={typed ? typed[which] : shownIn(value)}
         onValue={(v) => {
           // (A size on paper is asked for a printer: its resolution stands.)
-          if (units !== "px") dpiTold.current = true;
+          if (units !== "px") dpiOnPaper.current = true;
+          else {
+            // Typed in pixels after all, it is for a screen.
+            dpiOnPaper.current = false;
+            if (!dpiTold.current) setDpi(startDpi);
+          }
           setTyped(units === "px" ? null : which === 0 ? [v, typed ? typed[1] : shownIn(h)] : [typed ? typed[0] : shownIn(w), v]);
           set(Math.max(1, Math.round(v * per)));
         }}
@@ -30742,7 +31044,7 @@ function NewDocDialog({
               setTyped(null);
               const to = e.target.value as Units;
               setUnits(to);
-              if (!dpiTold.current) setDpi(forPaper(to));
+              if (!dpiTold.current && !dpiOnPaper.current) setDpi(forPaper(to));
             }}
             aria-label="Units"
           >
@@ -36310,6 +36612,11 @@ function KindProps({
         gradient: { Radial: { center: [0.5, 0.5], radius: 0.5, stops } },
       });
     };
+    /** What the stroke is painted with, where that is a gradient. */
+    const line = v.stroke?.gradient ?? null;
+    const lineStops = line ? gradientStops(line) : [];
+    const stopsGiven = (g: Gradient, stops: GradientStop[]): Gradient =>
+      "Linear" in g ? { Linear: { ...g.Linear, stops } } : "Radial" in g ? { Radial: { ...g.Radial, stops } } : { Conic: { ...g.Conic, stops } };
     /** Put a new stop list back into whichever gradient kind is set. */
     const withStops = (stops: GradientStop[]): NodeKind => {
       if (grad && "Linear" in grad)
@@ -36463,7 +36770,7 @@ function KindProps({
             aria-label="Stroke enabled"
           />
           Stroke
-          {v.stroke && (
+          {v.stroke && !line && (
             <input
               type="color"
               value={colorToHex(v.stroke.color)}
@@ -36483,9 +36790,55 @@ function KindProps({
             />
           )}
         </label>
+        {v.stroke && (
+          <label className="row">
+            Stroke type
+            <select
+              value={!line ? "solid" : "Radial" in line ? "radial" : "linear"}
+              onChange={(e) => {
+                const was = lineStops.length ? lineStops : [
+                  { offset: 0, color: v.stroke!.color },
+                  { offset: 1, color: authored("#ffffff") },
+                ];
+                const gradient: Gradient | null =
+                  e.target.value === "linear"
+                    ? { Linear: { ...endpoints(0), stops: was } }
+                    : e.target.value === "radial"
+                      ? { Radial: { center: [0.5, 0.5], radius: 0.7, stops: was } }
+                      : null;
+                onEdit(patch({ stroke: { ...v.stroke!, gradient } }), false);
+              }}
+              aria-label="Stroke type"
+            >
+              <option value="solid">Solid</option>
+              <option value="linear">Linear gradient</option>
+              <option value="radial">Radial gradient</option>
+            </select>
+          </label>
+        )}
+        {v.stroke && line && (
+          <>
+            <StopList
+              stops={lineStops}
+              name="Stroke stop"
+              authored={authored}
+              onChange={(next, gesture) => onEdit(patch({ stroke: { ...v.stroke!, gradient: stopsGiven(line, next) } }), gesture)}
+              onGestureEnd={onGestureEnd}
+            />
+            {"Linear" in line
+              ? slider("Stroke angle", angleOf(line), 0, 359, 1, (deg) =>
+                  patch({ stroke: { ...v.stroke!, gradient: { Linear: { ...line.Linear, ...turnedTo(line, deg) } } } }),
+                )
+              : "Radial" in line
+                ? slider("Stroke radius", line.Radial.radius, 0.05, 1.5, 0.05, (r) =>
+                    patch({ stroke: { ...v.stroke!, gradient: { Radial: { ...line.Radial, radius: r } } } }),
+                  )
+                : null}
+          </>
+        )}
         {v.stroke &&
           slider("Stroke width", v.stroke.width, 1, 50, 1, (w) =>
-            patch({ stroke: { ...v.stroke!, width: w } }),
+            patch({ stroke: { ...v.stroke!, width: w }, ...ruleOnPixels(v.shape, v.stroke!.width, w) }),
           )}
         {v.stroke && (() => {
           const line = even(

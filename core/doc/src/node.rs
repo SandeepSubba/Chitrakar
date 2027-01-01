@@ -2733,9 +2733,59 @@ pub struct Stroke {
     pub start_marker: Marker,
     #[serde(default)]
     pub end_marker: Marker,
+    /// A gradient the line is painted with in place of `color`, which stays
+    /// what it goes back to. In the units of the outline's own box, as a
+    /// fill's is, and never of a box thinner than the line: a straight rule
+    /// has no height to run a ramp down ([`Stroke::gradient_box`]).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gradient: Option<Box<Gradient>>,
 }
 
 impl Stroke {
+    /// What the line is painted with where it is a gradient that has any
+    /// colour to give.
+    pub fn ramp(&self) -> Option<&Gradient> {
+        self.gradient.as_deref().filter(|g| !g.stops().is_empty())
+    }
+
+    /// The least and the most of what it is painted with there is anywhere
+    /// along it: how see-through it is.
+    pub fn alphas(&self) -> (f32, f32) {
+        match self.ramp() {
+            Some(g) => g
+                .stops()
+                .iter()
+                .map(|s| s.color.alpha())
+                .fold((1.0, 0.0), |(l, m), a| (l.min(a), m.max(a))),
+            None => (self.color.alpha(), self.color.alpha()),
+        }
+    }
+
+    /// The box its gradient runs over, of an outline whose own is `[x0, y0,
+    /// x1, y1]`.
+    pub fn gradient_box(&self, [x0, y0, x1, y1]: [f32; 4]) -> [f32; 4] {
+        let least = self.width.max(1e-3);
+        let side = |a: f32, b: f32| match b - a {
+            d if d >= least => (a, b),
+            _ => {
+                let mid = 0.5 * (a + b);
+                (mid - 0.5 * least, mid + 0.5 * least)
+            }
+        };
+        let ((x0, x1), (y0, y1)) = (side(x0, x1), side(y0, y1));
+        [x0, y0, x1, y1]
+    }
+
+    /// Every colour it holds.
+    pub fn each_color_mut(&mut self, f: &mut impl FnMut(&mut AuthoredColor)) {
+        f(&mut self.color);
+        if let Some(gradient) = &mut self.gradient {
+            for stop in gradient.stops_mut() {
+                f(&mut stop.color);
+            }
+        }
+    }
+
     /// The most a mitred corner of it reaches, in half widths.
     pub fn miter_limit(&self) -> f32 {
         self.miter
@@ -3984,7 +4034,7 @@ impl Node {
                     f(fill);
                 }
                 if let Some(stroke) = stroke {
-                    f(&mut stroke.color);
+                    stroke.each_color_mut(f);
                 }
                 if let Some(gradient) = gradient {
                     for stop in gradient.stops_mut() {

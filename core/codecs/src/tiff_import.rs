@@ -480,6 +480,10 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             .as_deref()
             .and_then(|p| chitrakar_color::cms::CmykCms::new(p).ok());
     }
+    let mut inks = match &cmyk {
+        Some(_) => vec![0u8; pixels * 4],
+        None => Vec::new(),
+    };
     for i in 0..pixels {
         let s = &samples[i * channels..i * channels + channels];
         let px: [u8; 4] = match color {
@@ -503,6 +507,8 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
                 match &cmyk {
                     // Through the press profile it was separated for.
                     Some(t) => {
+                        inks[i * 4..i * 4 + 4]
+                            .copy_from_slice(&[s[0], s[1], s[2], s[3]].map(|v| v.min(255) as u8));
                         let c = t.to_working(ink(s[0]), ink(s[1]), ink(s[2]), ink(s[3]), 1.0);
                         let srgb = |v: f32| {
                             (chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)) * 255.0).round()
@@ -565,6 +571,9 @@ pub fn decode_tiff(bytes: &[u8]) -> Result<SourceImage, CodecError> {
             width,
             height,
             rgba8,
+            inks: cmyk
+                .and(icc)
+                .map(|icc| crate::inks::Inks { cmyk: inks, icc }),
         },
         orientation,
     ))

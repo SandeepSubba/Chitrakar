@@ -655,8 +655,37 @@ pub fn export_pdf_frames_marked(doc: &Document, marks: PrintMarks) -> Result<Vec
         // group or in another frame shows with what holds it, and nothing
         // else.
         let mut alone = doc.clone();
+        // One in another frame or a group is a page of what it holds, as its
+        // picture is (`artboard_pixels`), not of what its holder lets show:
+        // standing half out of it, half its page was white.
+        if doc.parent_of(frame).is_some_and(|up| up != root) {
+            let space = chitrakar_render::ancestor_space(doc, frame);
+            let node = doc.node(frame)?;
+            let last = alone.children_of(root)?.len();
+            for cmd in [
+                Command::SetClipped {
+                    id: frame,
+                    clipped: false,
+                },
+                Command::MoveNode {
+                    id: frame,
+                    parent: root,
+                    index: last,
+                },
+                Command::SetTransform {
+                    id: frame,
+                    transform: space.compose(node.transform),
+                },
+                Command::SetMask {
+                    id: frame,
+                    mask: (node.mask.as_ref()).map(|m| Box::new(m.carried_through(space))),
+                },
+            ] {
+                alone.apply(cmd)?;
+            }
+        }
         let mut chain = vec![frame];
-        while let Some(up) = doc.parent_of(*chain.last().unwrap_or(&frame)) {
+        while let Some(up) = alone.parent_of(*chain.last().unwrap_or(&frame)) {
             chain.push(up);
             if up == root {
                 break;
@@ -869,7 +898,10 @@ fn show_glyphs(
                 open = true;
             }
         }
+        // (A quarter turn's cosine is a few hundred-millionths, not nought.)
+        let whole = |v: f32| if v.abs() < 1e-6 { 0.0 } else { v };
         let (sin, cos) = g.angle.sin_cos();
+        let (sin, cos) = (whole(sin), whole(cos));
         let lean = run.lean;
         if let Some((first, pen, count)) = at {
             let (dx, dy) = (g.x - first.x, g.y - first.y);
@@ -1560,7 +1592,7 @@ impl Page {
                 } => {
                     let clear = |c: &AuthoredColor| c.alpha() < 1.0;
                     fill.as_ref().is_some_and(clear)
-                        || stroke.as_ref().is_some_and(|s| clear(&s.color))
+                        || stroke.as_ref().is_some_and(|s| s.alphas().0 < 1.0)
                         || gradient
                             .as_ref()
                             .is_some_and(|g| g.stops().iter().any(|s| clear(&s.color)))
@@ -2097,6 +2129,9 @@ impl Page {
                 gradient: Some(chitrakar_doc::Gradient::Conic { .. }),
                 ..
             } => false,
+            NodeKind::Vector {
+                stroke: Some(s), ..
+            } if matches!(s.ramp(), Some(chitrakar_doc::Gradient::Conic { .. })) => false,
             NodeKind::Vector { .. } => true,
             // A picture with its corners moved is no rectangle a PDF image
             // can be placed as, so it is drawn as the rest of what is not
@@ -2489,11 +2524,39 @@ impl Page {
         Ok(name)
     }
 
+    /// The inks a picture came with, where this file is for the press they
+    /// were separated for and they are the whole of what is drawn: made RGB
+    /// and separated again, black type in it came out in four inks.
+    fn own_inks(&self, id: &str, drawn: &chitrakar_doc::Resource) -> Option<Vec<u8>> {
+        let icc = self.doc.cmyk_profile_bytes()?;
+        let kept = self.doc.resource(id)?;
+        let size = (kept.width, kept.height);
+        let whole =
+            size == (drawn.width, drawn.height) && drawn.rgba8.chunks_exact(4).all(|p| p[3] == 255);
+        let original = self.doc.original(kept.inks.as_ref()?)?;
+        crate::inks::kept_for(&original.bytes, id, size, icc).filter(|_| whole)
+    }
+
     fn image_once(&mut self, width: u32, height: u32, rgba8: &[u8]) -> Result<String, PdfError> {
+        self.image_in(width, height, rgba8, None)
+    }
+
+    /// The picture in the inks given, or in those its colours come to.
+    fn image_in(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba8: &[u8],
+        inks: Option<Vec<u8>>,
+    ) -> Result<String, PdfError> {
         let n = (width * height) as usize;
         let bled = bleed(width as usize, height as usize, rgba8);
         let rgba8 = bled.as_deref().unwrap_or(rgba8);
         let (samples, space) = match &self.separate {
+            Some(_) if inks.is_some() => {
+                let space = self.icc_objects.expect("profile objects").1;
+                (inks.unwrap_or_default(), format!("{space} 0 R"))
+            }
             Some(sep) => {
                 let srgb: Vec<f32> = rgba8
                     .chunks(4)
@@ -3206,14 +3269,34 @@ impl Page {
                             opacity,
                         )
                 });
-                if let Some(s) = under {
-                    self.outside_under(shape, s, opacity, blend)?;
+                // A line painted with a gradient is the region it covers, with
+                // the shading through it.
+                let ramped = stroke
+                    .as_ref()
+                    .and_then(|s| crate::strokes::ramped(shape, s));
+                match (under, &ramped) {
+                    (Some(s), Some(r)) => self.ramp_stroke(s, r, false, opacity, blend)?,
+                    (Some(s), None) => self.outside_under(shape, s, opacity, blend)?,
+                    _ => {}
                 }
-                let stroke = if under.is_some() { &None } else { stroke };
+                let over = stroke.as_ref().filter(|_| under.is_none());
+                let over = over.zip(ramped.as_ref());
+                let stroke = if under.is_some() || ramped.is_some() {
+                    &None
+                } else {
+                    stroke
+                };
                 // A gradient paints in place of the flat fill, as on the
                 // page: a shading, clipped to the shape.
                 if let Some(g) = gradient {
-                    self.gradient_fill(g, shape, opacity, blend)?;
+                    let rule = if matches!(shape, VectorShape::Path { .. }) {
+                        "W*"
+                    } else {
+                        "W"
+                    };
+                    let cut = format!("{}{rule} n\n", path_ops(shape));
+                    let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
+                    self.gradient_fill(g, &cut, [x0, y0, x1, y1], opacity, blend)?;
                 }
                 let fill = if gradient.is_some() { &None } else { fill };
                 let alpha = |c: Option<&AuthoredColor>| c.map_or(1.0, |c| c.alpha());
@@ -3234,6 +3317,9 @@ impl Page {
                         "f"
                     };
                     let _ = writeln!(self.content, "{path}{rule}");
+                }
+                if let Some((s, r)) = over {
+                    self.ramp_stroke(s, r, true, opacity, blend)?;
                 }
                 // A stroke whose width varies along it is the region it
                 // covers, filled in its colour under a state of its own —
@@ -3492,7 +3578,13 @@ impl Page {
                         if let Some(gs) = self.gstate(opacity, opacity, blend) {
                             let _ = writeln!(self.content, "/{gs} gs");
                         }
-                        let name = self.image(res.width, res.height, &res.rgba8)?;
+                        let inks = self.own_inks(&raster.resource_id, &res);
+                        let name = match inks {
+                            Some(inks) => {
+                                self.image_in(res.width, res.height, &res.rgba8, Some(inks))?
+                            }
+                            None => self.image(res.width, res.height, &res.rgba8)?,
+                        };
                         // The unit square's top row is the image's first
                         // row: with y downwards here, that is a flip.
                         let _ = writeln!(
@@ -3733,6 +3825,30 @@ impl Page {
         Ok(())
     }
 
+    /// A line painted with a gradient: what it covers as the clip, on its own
+    /// side of the shape where it is `kept` to one, and the shading through it.
+    fn ramp_stroke(
+        &mut self,
+        s: &chitrakar_doc::Stroke,
+        r: &crate::strokes::Ramped,
+        kept: bool,
+        opacity: f32,
+        blend: BlendMode,
+    ) -> Result<(), PdfError> {
+        let Some(g) = s.ramp() else { return Ok(()) };
+        let path = path_ops(&r.path);
+        let side = match r.side {
+            _ if !kept => String::new(),
+            chitrakar_doc::StrokeAlign::Centre => String::new(),
+            chitrakar_doc::StrokeAlign::Inside => format!("{path}W* n\n"),
+            chitrakar_doc::StrokeAlign::Outside => {
+                format!("-1000000 -1000000 2000000 2000000 re\n{path}W* n\n")
+            }
+        };
+        let cut = format!("{side}{}W n\n", outline_ops(&r.outlines));
+        self.gradient_fill(g, &cut, r.over, opacity, blend)
+    }
+
     /// A shape filled with a gradient: a shading, in the unit box the
     /// gradient's geometry is written against, mapped onto the shape's box
     /// and clipped to the shape. Its colours are the engine's own ramp
@@ -3743,7 +3859,8 @@ impl Page {
     fn gradient_fill(
         &mut self,
         g: &chitrakar_doc::Gradient,
-        shape: &VectorShape,
+        cut: &str,
+        [x0, y0, x1, y1]: [f32; 4],
         opacity: f32,
         blend: BlendMode,
     ) -> Result<(), PdfError> {
@@ -3778,7 +3895,6 @@ impl Page {
             return Ok(());
         }
         stops.sort_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal));
-        let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
         // How far the shading has to reach. A pad is the ramp once and
         // PDF's own extension past its ends; a reflect or a repeat has no
         // extension in PDF, so the shading is stretched over every whole
@@ -4081,12 +4197,7 @@ impl Page {
         } else {
             None
         };
-        let rule = if matches!(shape, VectorShape::Path { .. }) {
-            "W*"
-        } else {
-            "W"
-        };
-        let _ = writeln!(self.content, "q\n{}{rule} n", path_ops(shape));
+        let _ = write!(self.content, "q\n{cut}");
         if let Some(gs) = self.gstate_masked(opacity, opacity, blend, mask) {
             let _ = writeln!(self.content, "/{gs} gs");
         }
@@ -4144,8 +4255,13 @@ impl Page {
                 let met: Vec<Below> = if !look {
                     vec![self.unseen()?; CELLS * CELLS]
                 } else if over {
+                    // As it is before its effects are laid on it: looked at
+                    // with them, an inner glow met itself, and came out some
+                    // forty levels off the page's.
+                    let mut bare = self.doc.clone();
+                    Self::strip(&mut bare, id)?;
                     let alone = chitrakar_render::Showing::Alone(id);
-                    Self::glance(&self.doc, at, grid, alone)?
+                    Self::glance(&bare, at, grid, alone)?
                         .into_iter()
                         .map(|(c, a)| match a > 0.1 {
                             true => Below::solid(Self::whole(c, a)),
@@ -4751,6 +4867,7 @@ fn marker_outlines(shape: &VectorShape, stroke: &chitrakar_doc::Stroke) -> Vec<S
         start_marker: chitrakar_doc::Marker::None,
         end_marker: chitrakar_doc::Marker::None,
         miter: None,
+        gradient: None,
         ..stroke.clone()
     };
     // Whatever the markers add to the line's own region is the markers.
@@ -5227,6 +5344,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: Some(chitrakar_doc::StrokeAlign::Inside),
             });
         }
@@ -5608,6 +5726,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
                 miter: None,
+                gradient: None,
             });
         }
         add(&mut doc, n, [0.0, 0.0]);
@@ -5673,6 +5792,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -5911,6 +6031,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 // A band lying outside the edge, which SVG and a page
                 // can only say by moving the shape or by clipping — so
                 // it is worth a witness watching them say it.
@@ -5981,6 +6102,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::Arrow,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -6187,6 +6309,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             doc.apply(Command::AddNode {
@@ -7857,7 +7980,13 @@ mod tests {
             "image pixel {:?}",
             at(85, 55)
         );
-        assert_eq!(at(95, 55), &[255, 255, 255], "its clear pixel shows paper");
+        // (A reader asked to smooth a picture carries a little of the pixel
+        // beside it in, its edge being as see-through there as it is solid.)
+        assert!(
+            at(95, 55).iter().all(|v| *v > 240),
+            "its clear pixel shows paper {:?}",
+            at(95, 55)
+        );
         assert!(
             at(112, 28)[2] > 200 && at(112, 28)[0] < 60,
             "the line is squared off past its last point {:?}",
@@ -8856,6 +8985,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -8968,6 +9098,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -9342,7 +9473,12 @@ mod tests {
             dx: 2.0,
             dy: 2.0,
             blur: 2.0,
-            color: RED,
+            color: AuthoredColor::Srgb {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 1.0,
+            },
             opacity: 0.9,
             spread: 0.0,
         }];
@@ -9407,10 +9543,10 @@ mod tests {
         // An inner shadow covers nothing the tile did not, so coverage
         // cannot see it: its colour can. Inside the tile's top-left corner
         // it darkens the tile, on the page and in the file alike, and in
-        // the tile's middle it does not. By how much is not asked: the
-        // page mixes a partly covering shade in linear light and a reader
-        // in the encoding it shows (PLAN §0), which here is twice the
-        // darkening — the same shade, mixed two ways.
+        // the tile's middle it does not. As much in the one as the other: a
+        // reader mixes in the encoding shown, and is given the share that
+        // comes to the page's colour over the tile — not over the tile with
+        // the shade on it, which left an inner glow forty levels off.
         let (Some(with), Some(without)) = (ghostscript_rgba(&doc), ghostscript_rgba(&bare)) else {
             return;
         };
@@ -9418,23 +9554,22 @@ mod tests {
             chitrakar_render::render(&doc).unwrap(),
             chitrakar_render::render(&bare).unwrap(),
         );
-        let lum = |p: [u8; 4]| p[0] as f32 + p[1] as f32 + p[2] as f32;
         for (x, y, shaded) in [(39usize, 5usize, true), (48, 13, false)] {
             let i = y * 64 + x;
-            let ours = lum(page.get(x as u32, y as u32).to_srgb8())
-                - lum(page_bare.get(x as u32, y as u32).to_srgb8());
-            let theirs = lum(with[i]) - lum(without[i]);
-            if shaded {
-                assert!(
-                    ours < -30.0 && theirs < -30.0,
-                    "({x}, {y}): the inner shadow darkens the page by {ours} and the file by {theirs}"
-                );
-            } else {
-                assert!(
-                    ours.abs() < 3.0 && theirs.abs() < 3.0,
-                    "({x}, {y}): {ours} {theirs}"
-                );
-            }
+            let ours = page.get(x as u32, y as u32).to_srgb8();
+            let plain = page_bare.get(x as u32, y as u32).to_srgb8();
+            let by = |a: [u8; 4], b: [u8; 4]| (0..3).map(|k| a[k].abs_diff(b[k])).max().unwrap();
+            assert_eq!(
+                by(ours, plain) > 30,
+                shaded,
+                "({x}, {y}): {ours:?} {plain:?}"
+            );
+            assert!(
+                by(without[i], plain) < 3,
+                "({x}, {y}): {plain:?} {:?}",
+                without[i]
+            );
+            assert!(by(with[i], ours) < 12, "({x}, {y}): {ours:?} {:?}", with[i]);
         }
     }
 
@@ -10128,6 +10263,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -10179,6 +10315,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -10220,6 +10357,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -10645,17 +10783,8 @@ mod tests {
         let mut frames = 0;
         for seed in 0..300u64 {
             let doc = chitrakar_doc::fixture::opaque_page(seed);
-            let root = doc.root();
-            let boards: Vec<NodeId> = doc
-                .children_of(root)
-                .unwrap()
-                .iter()
-                .copied()
-                .filter(|id| {
-                    let n = doc.node(*id).unwrap();
-                    n.visible && matches!(n.kind, NodeKind::Artboard { .. })
-                })
-                .collect();
+            // (In the order they stand in, which is the file's.)
+            let boards = frames_of(&doc);
             if boards.is_empty() {
                 continue;
             }

@@ -502,7 +502,8 @@ pub struct KeptRegion {
 /// It holds where each layer *was*, not the layers themselves, so the
 /// artwork is never copied and an edit to a layer's content shows in
 /// every comp. A layer added since is left as it is by every comp that
-/// does not know it, and one taken away is passed over.
+/// does not know it, but for an adjustment or a filter over what it does
+/// know, which is hidden; and one taken away is passed over.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LayerComp {
     pub name: String,
@@ -630,7 +631,7 @@ impl Look {
             f(c);
         }
         if let Some(s) = &mut self.stroke {
-            f(&mut s.color);
+            s.each_color_mut(f);
         }
         if let Some(g) = &mut self.gradient {
             for stop in g.stops_mut() {
@@ -838,6 +839,11 @@ pub struct Resource {
     /// as its EXIF. Written when the picture is added, like its pixels.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capture: Option<Capture>,
+    /// The inks a CMYK picture came with, among the document's originals:
+    /// what a PDF for the same press writes in place of these pixels
+    /// separated again. Written when the picture is added. Additive.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inks: Option<String>,
 }
 
 /// How a photograph was taken, as a camera's EXIF says it: the camera,
@@ -1018,6 +1024,7 @@ impl Document {
             height,
             rgba8: std::sync::Arc::new(Vec::new()),
             capture: None,
+            inks: None,
         });
         if held.rgba8.is_empty() && (held.width, held.height) == (width, height) {
             held.rgba8 = rgba8;
@@ -1032,6 +1039,7 @@ impl Document {
             height,
             rgba8: std::sync::Arc::new(Vec::new()),
             capture: None,
+            inks: None,
         });
         // One a file named and did not hold — or held other pixels under,
         // which are not taken — is filled in by the picture it names when
@@ -1052,6 +1060,22 @@ impl Document {
         }
         if let Some(r) = self.resources.get_mut(id) {
             r.capture.get_or_insert(capture);
+        }
+    }
+
+    /// Keep the inks a picture is made of beside it, as a file of the
+    /// document's own. Part of adding the picture, as [`Self::set_capture`].
+    pub fn set_inks(&mut self, id: &str, kept: Vec<u8>) {
+        if self.resources.contains_key(id) {
+            let inks = self.add_original("inks", kept);
+            self.name_inks(id, inks);
+        }
+    }
+
+    /// Say which of the originals a picture's inks are ([`Self::set_inks`]).
+    pub fn name_inks(&mut self, id: &str, inks: String) {
+        if let Some(r) = self.resources.get_mut(id) {
+            r.inks.get_or_insert(inks);
         }
     }
 
@@ -1099,7 +1123,11 @@ impl Document {
     /// Let a picture go: one nothing on the page, and no step of the
     /// history still standing, names (`Session::hold_history_in_memory`).
     pub fn remove_resource(&mut self, id: &str) -> Option<Resource> {
-        self.resources.remove(id)
+        let gone = self.resources.remove(id)?;
+        if let Some(inks) = &gone.inks {
+            self.originals.remove(inks);
+        }
+        Some(gone)
     }
 
     pub fn resource(&self, id: &str) -> Option<&Resource> {
@@ -1131,6 +1159,11 @@ impl Document {
             mask.each_resource(&mut |id| {
                 used.pictures.insert(id.to_string());
             });
+        }
+        for id in &used.pictures {
+            if let Some(inks) = self.resources.get(id).and_then(|r| r.inks.as_ref()) {
+                used.originals.insert(inks.clone());
+            }
         }
         used
     }
@@ -1170,6 +1203,7 @@ impl Document {
             height,
             rgba8: std::sync::Arc::new(Vec::new()),
             capture: None,
+            inks: None,
         });
         if held.rgba8.is_empty() {
             self.unread.insert(id.to_string(), png);
@@ -4302,6 +4336,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
             }),
             gradient: None,
             effects: vec![Effect::DropShadow {
@@ -6453,6 +6488,7 @@ mod tests {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
             });
             *gradient = Some(Gradient::Linear {
                 from: [0.0, 0.0],

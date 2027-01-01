@@ -27,5 +27,6 @@ wasm-bindgen = "0.2"
 [dev-dependencies]
 chitrakar-codecs.workspace = true
 chitrakar-color.workspace = true
-chitrakar-doc.workspace = true
+# (The fixture is the shapes both exporters are judged by.)
+chitrakar-doc = { workspace = true, features = ["fixture"] }
 chitrakar-render.workspace = true

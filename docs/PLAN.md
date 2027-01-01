@@ -19,7 +19,8 @@ two non-negotiable principles:
 *Handoff block — keep it current; it exists so a fresh session can resume
 without reading anything else.*
 
-- **Branch:** `claude/multiplatform-photo-vector-editor-enghs5`.
+- **Branch:** `main` (since round 181; the work before it came through
+  `claude/multiplatform-photo-vector-editor-enghs5`).
 - **Release readiness (asked November 2026: not ready for a 1.0 yet).**
   The editor itself is broad and well tested, but four audits in a row
   each found twenty or more bugs, and a release wants a round that finds
@@ -877,6 +878,17 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The hundred-and-ninety-fifth, other programs' files: a CMYK picture keeps its own inks,
+     and a PDF for the same press writes them as they came.
+     The hundred-and-ninety-fourth, photographs: a piece of one comes retouched; a page held to
+     its own ratio is cropped by the first drag; a comp is shown without adjustments laid since.
+     The hundred-and-ninety-third, arranging: dragged from inside a selection with Move, that
+     part of a layer comes off it; Divide where they cross; a mirrored copy beside or below.
+     The hundred-and-ninety-second, effects: a PDF's inner glow and bevel are the page's
+     colours; what is pulled lies on whole pixels; stars and groups keep their borders too.
+     The hundred-and-ninety-first, screens and the web: a box given a width keeps its border
+     and corners; spacing, text and rules on whole pixels; lines painted with a gradient; an
+     SVG for each frame.
      The hundred-and-ninetieth, the last recheck of ten: four real jobs through, saved, closed
      and killed halfway; Resize page in millimetres; a PDF no longer said to come out darker.
      The hundred-and-eighty-ninth, keys and windows: Photoshop's chords for the adjustments,
@@ -13849,6 +13861,75 @@ without reading anything else.*
   of a few pixels develop unlike their preview; a long edge far smaller
   than the picture writes a resolution of a few dpi; kept export setups
   are named without their area.
+  **A hundred-and-ninety-fifth audit (January 2027).** Other programs' files again.
+  *A CMYK picture keeps its inks* (a TIFF or a JPEG with the profile it was separated for):
+  beside what it shows as, its inks are kept among the document's originals (`Resource::inks`,
+  `core/codecs/src/inks.rs`), travel with a copy, and a PDF for the same press writes them in
+  place of its colours separated again: black type was black ink alone, and came out in four.
+  Opened on its own, it brings its press's profile with it. Only where the whole of the picture
+  is drawn as it is: with an adjustment over it or an effect on it, it is separated anew.
+  Tests: `a_cmyk_picture_keeps_its_inks`, `inks_are_kept_for_their_picture_and_their_press`.
+  **A hundred-and-ninety-fourth audit (January 2027).** Editing photographs: seventeen
+  corrections and filters against their formulas, healing, red eyes, crops, a batch, comps.
+  *A piece of a photograph* (Ctrl+J, a copy, or dragged off by Move) left the healed spots and the
+  red eyes put right behind, and the blemish was back; it is a group now, the photograph and its
+  retouching wearing the region (`copy_region`). *Dragged just after healing*, with the spot still
+  picked, the whole photograph went. *A page held to its own ratio* by Crop took the first drag for
+  a move of the frame and lost it. *Heal in a corner* found nothing like it. *A comp* hides an
+  adjustment or a filter laid since it was kept (`laid_since`): Colour went out in black and white.
+  Tests: `a_piece_of_a_photograph_comes_retouched`,
+  `a_comp_is_shown_without_an_adjustment_laid_since`; smoke 9hg. Left: two photographs edge to
+  edge show a faint light line where their join falls inside a pixel (at Fit, or exported at
+  another size); a crop asked to merge its heals first is two steps.
+  **A hundred-and-ninety-third audit (January 2027).** Taking apart and putting together.
+  *Move inside what is picked out* takes that part of the picked layer off as a layer of its own
+  and carries it, the region with it (`region_cuts`, `float_region`); with Alt a copy of it; once
+  more, it is the same piece that goes on. *Divide where they cross* (Layer › Combine shapes,
+  `divide_nodes`) makes two or more shapes the pieces their outlines cut them into, each in the
+  colour that showed there. *Mirrored copy* to the right or below (Layer › Transform,
+  `mirror_copies`) is the other half of a symmetrical thing in one step.
+  Found by its tester and mended: a corner pulled slowly ended two or three times too large, each
+  uneven step having multiplied the last; kept in proportion, a box's border was scaled or kept
+  by chance. A round or a soft piece was cut again by every drag, and a marquee round a whole
+  layer stayed behind (`region_cuts` asks by what is covered, not by the box). The arrow keys
+  carry what is picked out, and with Shift a drag of it keeps to one way. A piece of a clipped
+  layer stays clipped. Flip and the mirrored copy of a cut-out go by what shows.
+  Tests: seven pieces covering what three shapes covered, a region carried off, a piece not cut
+  again, a cut-out mirrored; smoke 9hd, 9hf.
+  **A hundred-and-ninety-second audit (January 2027).** Effects, gradients and blends through
+  every way out: a button, neon type, a badge, a glass card, twelve sets of effects in twelve
+  states, eight shapes with twelve gradient lines. Nothing was lost, doubled or cut off.
+  *A PDF's inner glow, inner shadow and bevel* were up to forty levels off: the share that comes
+  to the page's colour was worked out over the layer with the effect already on it
+  (`effect_image`). *A side or a corner pulled* at any zoom but 100% left a box at 261.19 and
+  soft at both sides; it lies on whole pixels (`onWhole`), or, at a corner with Ctrl, anywhere. *Stars,
+  polygons, groups and several picked together* keep their borders given a width, as one box did
+  (`group_resized`). A line that fades is named among what is half clear. Ctrl+J goes on from a
+  copy come back to by undoing the next.
+  *Ghostscript's tests of the PDF* had skipped on every machine since it was last installed, and
+  four failed once it was: two were the tests' (pages in the order frames stand, a smoothed
+  clear pixel); a quarter turn's cosine was written as some billionths; and a frame standing out
+  of the one it is in had a page of only what that one lets show, where its picture has all of
+  it. Smoke 9he. Left: where a layer comp is kept, and for a linked copy, a side pulled still
+  stretches the border; a group stretched as one where it holds a copy, a frame or an adjustment.
+  **A hundred-and-ninety-first audit (January 2027).** A week for screens: a page in three
+  widths, twenty icons, a button with copies that follow, a form, a table, a bar on four frames.
+  *A box given a width* (typed, pulled by a side, or stretched by the frame it is pinned in) is a
+  box of that width, its border as thick and its corners as round as they were
+  (`Session::resized`, `given_size`): it was stretched as a picture, and a field three times as
+  wide had sides three times as thick. Made larger the same both ways, it is scaled, border and
+  all, as before; and so is anything wearing a mask.
+  *Whole pixels*: layers on them stay on them as they are spaced and centred; a text put down by
+  a click lands on them, or on the grid that shows; a level rule fills them at any width.
+  *A line painted with a gradient* (`Stroke::gradient`, Stroke type in the panel): linear or
+  radial over the shape's box, on the page, and in an SVG and a PDF as the region it covers.
+  *Export*: an SVG for each frame, and a picked layer's file has the layer's name. *Copies*:
+  Ctrl+J on a copy moved off goes as far again. The next line is as wide as the last.
+  *Left by the rounds before*: F2 with the panel hidden typed the name into the tools, and
+  Backspace took the layer; words of a heading that differed were not told apart in another
+  program; a step like the last was not said; 4 and 5 for 45 were two steps.
+  Tests: thirty-six such lines against a reader of each format, a box resized three ways,
+  spacing; smoke 9hb, 9hc. Left: a copy's own layer stops following the original altogether.
   **A hundred-and-ninetieth audit (December 2026).** The last recheck of rounds 181 to 189: a
   photograph for a print, a logo, a booklet of eight for the press and a cut-out with glass
   before it, each done through the page, saved, opened again, exported and killed halfway.

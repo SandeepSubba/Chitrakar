@@ -8726,6 +8726,7 @@ fn pen_of(s: &usvg::Stroke, color: AuthoredColor, scale: f32) -> Option<Stroke> 
         // A file says how far a point may reach, and Illustrator's say ten:
         // cut at this engine's own four, a star lost its points.
         miter: Some(s.miterlimit().get()).filter(|m| (m - chitrakar_doc::MITER_LIMIT).abs() > 1e-3),
+        gradient: None,
         // SVG has no notion of which side of the outline a
         // stroke lies on: it always straddles it. So a file
         // says "centred" by saying nothing.

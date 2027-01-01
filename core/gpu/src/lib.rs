@@ -6584,6 +6584,11 @@ fn vector(
     alpha: f32,
     out: &mut Scene,
 ) -> Option<()> {
+    // A line painted with a gradient is the CPU's: the band's quads carry one
+    // colour.
+    if stroke.is_some_and(|s| s.width > 0.0 && s.ramp().is_some()) {
+        return None;
+    }
     // A path inside a layer whose outline is measured off a needle: the
     // CPU renderer's pixels (`Scene::exact`). Every path there, rather
     // than the needles alone, so that what asks and what answers never
@@ -13295,6 +13300,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         Box::new(node)
@@ -13698,6 +13704,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         let id = add(&mut doc, Box::new(node), Transform::translation(10.0, 8.0));
@@ -14498,6 +14505,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         let stroke = add(
@@ -16820,6 +16828,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                     });
                 }
                 let mut doc = Document::new(60, 40, ColorMode::Rgb);
@@ -21080,6 +21089,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             add(&mut doc, Box::new(node), Transform::translation(6.4, 5.3));
@@ -21807,6 +21817,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                     });
                 }
                 n
@@ -23299,6 +23310,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             add(&mut doc, Box::new(inked), Transform::translation(6.0, 6.0));
@@ -23589,6 +23601,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         bordered.mask = Some(chitrakar_doc::Mask {
@@ -23656,6 +23669,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         let over = add(&mut doc, over, Transform::translation(12.0, 12.0));
@@ -23994,6 +24008,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                     }),
                     gradient: None,
                 }),
@@ -25079,6 +25094,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             all.push((

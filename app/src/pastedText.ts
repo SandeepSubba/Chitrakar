@@ -5,6 +5,17 @@
 import { colorToHex, type AuthoredColor, type TextList } from "./engine";
 import type { StyledWords, Styling } from "./runs";
 
+/** A stretch's look as a style, where it is not its block's. */
+function cssOf(own: Styling, block: Styling): string {
+  const rules: string[] = [];
+  if (own.fill) rules.push(`color:${colorToHex(own.fill as AuthoredColor).slice(0, 7)}`);
+  if (own.bold === false && block.bold) rules.push("font-weight:normal");
+  if (own.italic === false && block.italic) rules.push("font-style:normal");
+  if (typeof own.font === "string" && own.font) rules.push(`font-family:'${own.font.replace(/['\\;]/g, "")}'`);
+  if (typeof own.size === "number" && typeof block.size === "number" && block.size > 0) rules.push(`font-size:${Math.round((own.size / block.size) * 100)}%`);
+  return rules.join(";");
+}
+
 /** The editor's own words written out for the clipboard: as a page says
  * them for others, and all their looks for this one. */
 export function wordsAsHtml(said: StyledWords): string {
@@ -18,10 +29,15 @@ export function wordsAsHtml(said: StyledWords): string {
   };
   for (const { from, to, styling } of said.spans) {
     plain(from);
+    // What it says that a tag does not: its own colour and font, and not being
+    // what the block is ("normal" in a bold heading came out bold).
+    const own = cssOf(styling, said.block ?? {});
+    if (own) html += `<span style="${safe(own)}">`;
     const tags = (["bold", "italic", "underline", "strike"] as const).filter((k) => styling[k]).map((k) => ({ bold: "b", italic: "i", underline: "u", strike: "s" })[k]);
     html += tags.map((t) => `<${t}>`).join("");
     plain(to);
     html += tags.reverse().map((t) => `</${t}>`).join("");
+    if (own) html += "</span>";
   }
   plain(said.text.length);
   // What the block says of them all, as a style another program reads: a red

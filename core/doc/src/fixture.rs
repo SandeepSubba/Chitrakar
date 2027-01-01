@@ -234,6 +234,7 @@ pub fn everything() -> Fixture {
                 start_marker: Marker::None,
                 end_marker: Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         doc.apply(Command::SetKind {
@@ -973,6 +974,7 @@ pub fn everything() -> Fixture {
                 start_marker: Marker::Arrow,
                 end_marker: Marker::Dot,
                 miter: None,
+                gradient: None,
             }),
         }),
     })
@@ -1438,6 +1440,7 @@ pub fn everything() -> Fixture {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             Box::new(node)
@@ -1683,6 +1686,7 @@ pub fn everything() -> Fixture {
                     start_marker: Marker::None,
                     end_marker: Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             Box::new(node)
@@ -2284,6 +2288,7 @@ pub fn everything() -> Fixture {
             end_marker: Marker::None,
             // (Of its own on the one that is mitred.)
             miter: matches!(join, crate::StrokeJoin::Miter).then_some(8.0),
+            gradient: None,
         };
         let zigzag = VectorShape::Path {
             points: vec![[0.0, 4.0], [4.0, 0.5], [8.0, 4.0], [12.0, 0.5]],
@@ -2988,6 +2993,7 @@ impl Rng {
                             start_marker: marker(self),
                             end_marker: marker(self),
                             miter: None,
+                            gradient: None,
                         });
                         // Where a dashed stroke starts in its pattern, from
                         // the pattern itself rather than another draw, so
@@ -5176,4 +5182,95 @@ pub fn came_back(
         return Err(format!("a guide left somewhere else: {has} against {had}"));
     }
     Ok(())
+}
+
+/// Six shapes by six lines painted with a gradient, 80 pixels to each: inside,
+/// across and outside the edge, dashed, fading away, on boxes, rings, closed
+/// and open paths and a rule with no height.
+pub fn ramped_lines() -> Document {
+    let c = |r: f32, g: f32, b: f32, a: f32| AuthoredColor::Srgb { r, g, b, a };
+    let stop = |offset: f32, color: AuthoredColor| GradientStop { offset, color };
+    let linear = |a: f32| {
+        Box::new(Gradient::Linear {
+            from: [0.0, 0.0],
+            to: [1.0, 1.0],
+            stops: vec![
+                stop(0.0, c(0.9, 0.1, 0.1, 1.0)),
+                stop(1.0, c(0.1, 0.2, 0.9, a)),
+            ],
+            spread: crate::Spread::Pad,
+        })
+    };
+    let radial = Box::new(Gradient::Radial {
+        center: [0.5, 0.5],
+        radius: 0.7,
+        stops: vec![
+            stop(0.3, c(1.0, 0.8, 0.1, 1.0)),
+            stop(1.0, c(0.1, 0.5, 0.2, 1.0)),
+        ],
+        axes: None,
+        spread: crate::Spread::Pad,
+        focus: None,
+    });
+    let path = |points: Vec<[f32; 2]>, closed: bool| VectorShape::Path {
+        points,
+        handles: Vec::new(),
+        closed,
+        smooth: false,
+        subpaths: Vec::new(),
+    };
+    let shapes = [
+        VectorShape::Rect {
+            width: 50.0,
+            height: 40.0,
+            radius: 0.0,
+        },
+        VectorShape::Rect {
+            width: 50.0,
+            height: 40.0,
+            radius: 9.0,
+        },
+        VectorShape::Ellipse { rx: 25.0, ry: 20.0 },
+        path(vec![[0.0, 40.0], [25.0, 0.0], [50.0, 40.0]], true),
+        path(vec![[0.0, 20.0], [50.0, 20.0]], false),
+        path(vec![[0.0, 0.0], [20.0, 40.0], [50.0, 5.0]], false),
+    ];
+    let mut doc = Document::new(480, 480, ColorMode::Rgb);
+    let root = doc.root();
+    let mut n = 0;
+    for (i, shape) in shapes.iter().enumerate() {
+        for j in 0..6 {
+            let mut node = Node::vector("s", shape.clone());
+            node.transform.e = 15.0 + 80.0 * j as f32;
+            node.transform.f = 20.0 + 80.0 * i as f32;
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = matches!(j, 0..=2).then(|| c(0.95, 0.95, 0.85, 1.0));
+                let mut line: Stroke = serde_json::from_str(
+                    r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":8}"#,
+                )
+                .unwrap();
+                line.align = Some(match j {
+                    0 => StrokeAlign::Inside,
+                    2 | 5 => StrokeAlign::Outside,
+                    _ => StrokeAlign::Centre,
+                });
+                line.gradient = Some(if j == 1 { radial.clone() } else { linear(1.0) });
+                if j == 3 {
+                    line.dash = vec![12.0, 6.0];
+                }
+                if j == 4 {
+                    line.gradient = Some(linear(0.0));
+                }
+                *stroke = Some(line);
+            }
+            doc.apply(Command::AddNode {
+                parent: root,
+                index: n,
+                node: Box::new(node),
+            })
+            .unwrap();
+            n += 1;
+        }
+    }
+    doc
 }

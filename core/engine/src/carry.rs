@@ -24,6 +24,9 @@ struct Picture {
     height: u32,
     #[serde(default)]
     capture: Option<chitrakar_doc::Capture>,
+    /// Which of the originals its inks are (`Resource::inks`).
+    #[serde(default)]
+    inks: Option<String>,
     /// Still the PNG its file had, too large to open (`Document::unread`).
     #[serde(default)]
     unread: bool,
@@ -101,6 +104,7 @@ pub fn told() -> Option<String> {
             width: p.width,
             height: p.height,
             capture: p.capture.clone(),
+            inks: p.inks.clone(),
             unread: false,
         });
         let unread = clip.unread.iter().map(|(id, width, height, _)| Picture {
@@ -108,6 +112,7 @@ pub fn told() -> Option<String> {
             width: *width,
             height: *height,
             capture: None,
+            inks: None,
             unread: true,
         });
         serde_json::to_string(&Told {
@@ -209,6 +214,7 @@ pub fn all_here() -> Result<(), EngineError> {
             height: p.height,
             rgba8: std::sync::Arc::new(bytes),
             capture: p.capture,
+            inks: p.inks,
         });
     }
     let originals = told

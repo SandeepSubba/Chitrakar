@@ -270,6 +270,8 @@ struct ClippedPicture {
     /// sixteen photographs twice stopped the engine.
     rgba8: std::sync::Arc<Vec<u8>>,
     capture: Option<chitrakar_doc::Capture>,
+    /// Which of `originals` the inks it came with are (`Resource::inks`).
+    inks: Option<String>,
 }
 
 /// What is said of a photograph whose file ends before it does.
@@ -526,6 +528,24 @@ fn turn_of(t: Transform) -> Transform {
         e: 0.0,
         f: 0.0,
     }
+}
+
+/// A line whose gradient lies where it lay, on a shape of another box
+/// (`rebox_gradient`).
+fn line_reboxed(
+    mut stroke: chitrakar_doc::Stroke,
+    was: (f32, f32, f32, f32),
+    now: (f32, f32, f32, f32),
+) -> chitrakar_doc::Stroke {
+    let over = |(a, b, c, d): (f32, f32, f32, f32)| {
+        let [a, b, c, d] = stroke.gradient_box([a, b, c, d]);
+        (a, b, c, d)
+    };
+    let (was, now) = (over(was), over(now));
+    if let Some(g) = &mut stroke.gradient {
+        **g = rebox_gradient(g, was, now);
+    }
+    stroke
 }
 
 /// A gradient `t` of the way from one to another: point by point and
@@ -1461,6 +1481,121 @@ fn traced_from_pixels(shape: &VectorShape, width: f32) -> bool {
     let single = lengths.iter().filter(|l| **l <= step * 1.05).count();
     let sides = lengths.len();
     step < width && sides >= 16 && single * 5 >= sides * 2
+}
+
+/// A shape cut up: where it stood and how faded, and what took its place.
+type CutInto = (NodeId, (Transform, f32), Vec<(NodeId, Transform, f32)>);
+
+type Ring = Vec<[f32; 2]>;
+
+/// Whether a point is inside a ring.
+fn ring_holds(ring: &[[f32; 2]], p: [f32; 2]) -> bool {
+    let mut inside = false;
+    let n = ring.len();
+    for i in 0..n {
+        let (q, r) = (ring[i], ring[(i + n - 1) % n]);
+        if (q[1] > p[1]) != (r[1] > p[1])
+            && p[0] < (r[0] - q[0]) * (p[1] - q[1]) / (r[1] - q[1]) + q[0]
+        {
+            inside = !inside;
+        }
+    }
+    inside
+}
+
+/// How much of the page a ring covers.
+fn ring_area(ring: &[[f32; 2]]) -> f32 {
+    let n = ring.len();
+    (0..n)
+        .map(|i| {
+            let (p, q) = (ring[i], ring[(i + 1) % n]);
+            p[0] * q[1] - q[0] * p[1]
+        })
+        .sum::<f32>()
+        .abs()
+        / 2.0
+}
+
+/// Rings into pieces: every ring inside an even number of the
+/// others is an outline, and a ring inside an odd number is a hole
+/// in the smallest outline round it.
+fn pieces_of(rings: Vec<Ring>) -> Vec<Vec<Ring>> {
+    // Asked at a point inside each, not at its first: two rings
+    // can touch there, and an exclusion's empty overlap came out
+    // of the cut filled in.
+    let at: Vec<[f32; 2]> = rings
+        .iter()
+        .map(|r| chitrakar_render::boolean::point_inside(r).unwrap_or(r[0]))
+        .collect();
+    let depth: Vec<usize> = (0..rings.len())
+        .map(|i| {
+            rings
+                .iter()
+                .enumerate()
+                .filter(|(j, o)| *j != i && ring_holds(o, at[i]))
+                .count()
+        })
+        .collect();
+    let outers: Vec<usize> = (0..rings.len())
+        .filter(|i| depth[*i].is_multiple_of(2))
+        .collect();
+    let mut out: Vec<Vec<Ring>> = outers.iter().map(|i| vec![rings[*i].clone()]).collect();
+    for (i, ring) in rings.iter().enumerate() {
+        if depth[i].is_multiple_of(2) {
+            continue;
+        }
+        let home = outers
+            .iter()
+            .enumerate()
+            .filter(|(_, o)| ring_holds(&rings[**o], at[i]))
+            .min_by(|x, y| ring_area(&rings[*x.1]).total_cmp(&ring_area(&rings[*y.1])))
+            .map(|(k, _)| k);
+        if let Some(k) = home {
+            out[k].push(ring.clone());
+        }
+    }
+    out
+}
+
+/// A piece of a shape, its outline in the shape's own space: the shape's look
+/// and place, and its gradients laid in the piece's box as they lay in the
+/// whole shape's. Copied as they were, each piece showed the whole ramp.
+fn cut_of(node: &Node, piece: &[Ring], known: &[chitrakar_render::fit::Known], fine: f32) -> Node {
+    let mut cut = node.clone();
+    let NodeKind::Vector {
+        shape,
+        fill,
+        stroke,
+        gradient,
+    } = &node.kind
+    else {
+        return cut;
+    };
+    let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+    for p in piece.iter().flatten() {
+        lo = [lo[0].min(p[0]), lo[1].min(p[1])];
+        hi = [hi[0].max(p[0]), hi[1].max(p[1])];
+    }
+    let was_box = chitrakar_render::gradient_box(shape);
+    let now_box = (lo[0], lo[1], hi[0], hi[1]);
+    cut.kind = NodeKind::Vector {
+        shape: path_of(
+            chitrakar_render::rings_in_curves(piece, known, fine)
+                .iter()
+                .map(|r| r.mapped(|p| [p[0] - lo[0], p[1] - lo[1]]))
+                .collect(),
+        ),
+        fill: fill.clone(),
+        stroke: stroke.as_ref().map(|s| chitrakar_doc::Stroke {
+            widths: Vec::new(),
+            ..line_reboxed(stroke_as_path(shape, s), was_box, now_box)
+        }),
+        gradient: gradient
+            .as_ref()
+            .map(|g| rebox_gradient(g, was_box, now_box)),
+    };
+    cut.transform = node.transform.compose(Transform::translation(lo[0], lo[1]));
+    cut
 }
 
 impl Session {
@@ -4627,10 +4762,21 @@ impl Session {
                 continue;
             }
             let fades = match &node.kind {
-                NodeKind::Vector { fill, gradient, .. } => match gradient {
-                    Some(g) => g.stops().iter().any(|s| part(s.color.alpha())),
-                    None => fill.as_ref().is_some_and(|f| part(f.alpha())),
-                },
+                NodeKind::Vector {
+                    fill,
+                    gradient,
+                    stroke,
+                    ..
+                } => {
+                    let line = stroke.as_ref().filter(|s| s.width > 0.0).is_some_and(|s| {
+                        let (least, most) = s.alphas();
+                        part(least) || part(most) || (least < 0.01) != (most < 0.01)
+                    });
+                    line || match gradient {
+                        Some(g) => g.stops().iter().any(|s| part(s.color.alpha())),
+                        None => fill.as_ref().is_some_and(|f| part(f.alpha())),
+                    }
+                }
                 NodeKind::Paint { strokes } => strokes
                     .iter()
                     .any(|s| !s.erase && part(s.color.alpha() * s.laid())),
@@ -6013,11 +6159,18 @@ impl Session {
             true => (0.03 / seen.max(1e-6)).min(0.16 / detail),
             false => 0.16 / detail,
         };
+        let outline = in_curves(&shifted, fine);
+        // Its gradient over the same ground, in the outline's own box.
+        let ramp = stroke.ramp().map(|g| {
+            let was = chitrakar_render::stroke_gradient_box(shape, stroke);
+            let (a, b, c, d) = chitrakar_render::gradient_box(&outline);
+            rebox_gradient(g, was, (a + x0, b + y0, c + x0, d + y0))
+        });
         let outline_kind = NodeKind::Vector {
-            shape: in_curves(&shifted, fine),
+            shape: outline,
             fill: Some(stroke.color.clone()),
             stroke: None,
-            gradient: None,
+            gradient: ramp,
         };
         let index = self
             .doc
@@ -6678,7 +6831,19 @@ impl Session {
             }
             (g, _) => g,
         };
-        let stroke = stroke.map(|s| stroke_as_path(&bottom_shape, &s));
+        let stroke = stroke.map(|s| {
+            let s = stroke_as_path(&bottom_shape, &s);
+            if !local {
+                return s;
+            }
+            let (mut x1, mut y1) = (f32::MIN, f32::MIN);
+            for p in std::iter::once(&points).chain(subpaths.iter()).flatten() {
+                x1 = x1.max(p[0] + x0);
+                y1 = y1.max(p[1] + y0);
+            }
+            let was = chitrakar_render::gradient_box(&bottom_shape);
+            line_reboxed(s, was, (x0, y0, x1, y1))
+        });
         // Said again in curves where the outline bends: combined, an
         // ellipse came back as fifty-six straight steps, faceted close to
         // and fifty anchors to edit. Within a quarter of a pixel on the
@@ -6874,7 +7039,6 @@ impl Session {
         apply: bool,
     ) -> Result<Vec<NodeId>, EngineError> {
         use chitrakar_render::boolean::{combine_or_nudge, BoolOp};
-        type Ring = Vec<[f32; 2]>;
         if !(a.iter().chain(&b).all(|v| v.is_finite())) || (a[0] - b[0]).hypot(a[1] - b[1]) < 1e-3 {
             return Err(EngineError::BadCommand(
                 "a cut is a line between two points".into(),
@@ -6934,86 +7098,14 @@ impl Session {
             }
             out
         };
-        // Whether a point is inside a ring, and how much a ring covers.
-        let within = |ring: &Ring, p: [f32; 2]| {
-            let mut inside = false;
-            let n = ring.len();
-            for i in 0..n {
-                let (q, r) = (ring[i], ring[(i + n - 1) % n]);
-                if (q[1] > p[1]) != (r[1] > p[1])
-                    && p[0] < (r[0] - q[0]) * (p[1] - q[1]) / (r[1] - q[1]) + q[0]
-                {
-                    inside = !inside;
-                }
-            }
-            inside
-        };
-        let area = |ring: &Ring| {
-            let n = ring.len();
-            (0..n)
-                .map(|i| {
-                    let (p, q) = (ring[i], ring[(i + 1) % n]);
-                    p[0] * q[1] - q[0] * p[1]
-                })
-                .sum::<f32>()
-                .abs()
-                / 2.0
-        };
-        // Rings into pieces: every ring inside an even number of the
-        // others is an outline, and a ring inside an odd number is a hole
-        // in the smallest outline round it.
-        let pieces = |rings: Vec<Ring>| -> Vec<Vec<Ring>> {
-            // Asked at a point inside each, not at its first: two rings
-            // can touch there, and an exclusion's empty overlap came out
-            // of the cut filled in.
-            let at: Vec<[f32; 2]> = rings
-                .iter()
-                .map(|r| chitrakar_render::boolean::point_inside(r).unwrap_or(r[0]))
-                .collect();
-            let depth: Vec<usize> = (0..rings.len())
-                .map(|i| {
-                    rings
-                        .iter()
-                        .enumerate()
-                        .filter(|(j, o)| *j != i && within(o, at[i]))
-                        .count()
-                })
-                .collect();
-            let outers: Vec<usize> = (0..rings.len())
-                .filter(|i| depth[*i].is_multiple_of(2))
-                .collect();
-            let mut out: Vec<Vec<Ring>> = outers.iter().map(|i| vec![rings[*i].clone()]).collect();
-            for (i, ring) in rings.iter().enumerate() {
-                if depth[i].is_multiple_of(2) {
-                    continue;
-                }
-                let home = outers
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, o)| within(&rings[**o], at[i]))
-                    .min_by(|x, y| area(&rings[*x.1]).total_cmp(&area(&rings[*y.1])))
-                    .map(|(k, _)| k);
-                if let Some(k) = home {
-                    out[k].push(ring.clone());
-                }
-            }
-            out
-        };
         let mut work = self.doc.clone();
         let (mut cmds, mut made) = (Vec::new(), Vec::new());
         let mut cut_away: Vec<NodeId> = Vec::new();
         // Each shape cut: where it stood, and what took its place where.
-        type Placed = Vec<(NodeId, Transform, f32)>;
-        let mut replaced: Vec<(NodeId, (Transform, f32), Placed)> = Vec::new();
+        let mut replaced: Vec<CutInto> = Vec::new();
         for id in asked {
             let node = work.node(id)?.clone();
-            let NodeKind::Vector {
-                shape,
-                fill,
-                stroke,
-                gradient,
-            } = &node.kind
-            else {
+            let NodeKind::Vector { shape, .. } = &node.kind else {
                 continue;
             };
             // A shape live copies follow is left whole: cut, it is taken
@@ -7075,7 +7167,7 @@ impl Session {
             // And through it: a line ending inside the shape does not
             // divide it, and splitting along the whole line through it
             // would cut where nothing was drawn.
-            let inside = |p: [f32; 2]| rings.iter().filter(|r| within(r, p)).count() % 2 == 1;
+            let inside = |p: [f32; 2]| rings.iter().filter(|r| ring_holds(r, p)).count() % 2 == 1;
             if !crosses || inside(pa) || inside(pb) {
                 continue;
             }
@@ -7167,48 +7259,17 @@ impl Session {
             };
             let mut index = at_start;
             let made_before = made.len();
-            let was_box = chitrakar_render::gradient_box(shape);
             for half in halves {
-                for piece in pieces(half) {
-                    let (mut x0, mut y0) = (f32::MAX, f32::MAX);
-                    for p in piece.iter().flatten() {
-                        x0 = x0.min(p[0]);
-                        y0 = y0.min(p[1]);
-                    }
-                    let (mut x1, mut y1) = (f32::MIN, f32::MIN);
-                    for p in piece.iter().flatten() {
-                        x1 = x1.max(p[0]);
-                        y1 = y1.max(p[1]);
-                    }
+                for piece in pieces_of(half) {
                     // A copy of the shape, so its look and its effects and
                     // its mask (in the parent's space) come along, as a
                     // boolean's result does.
-                    let mut cut = node.clone();
+                    let mut cut = cut_of(&node, &piece, &known, fine);
                     if held {
                         // The group is held to nothing; its pieces are not
                         // held to one another either.
                         cut.clipped = false;
                     }
-                    cut.kind = NodeKind::Vector {
-                        shape: path_of(
-                            chitrakar_render::rings_in_curves(&piece, &known, fine)
-                                .iter()
-                                .map(|r| r.mapped(|p| [p[0] - x0, p[1] - y0]))
-                                .collect(),
-                        ),
-                        fill: fill.clone(),
-                        stroke: stroke.as_ref().map(|s| chitrakar_doc::Stroke {
-                            widths: Vec::new(),
-                            ..stroke_as_path(shape, s)
-                        }),
-                        // Laid in the piece's own box, as the whole shape's
-                        // gradient lay in its box: copied as it was, each
-                        // piece showed the whole ramp.
-                        gradient: gradient
-                            .as_ref()
-                            .map(|g| rebox_gradient(g, was_box, (x0, y0, x1, y1))),
-                    };
-                    cut.transform = t.compose(Transform::translation(x0, y0));
                     let add = Command::AddNode {
                         parent: into,
                         index,
@@ -7225,7 +7286,7 @@ impl Session {
             cmds.push(remove);
             cut_away.push(id);
             // Into the comps as the shape was: the group, or each piece.
-            let into_comps: Placed = if held {
+            let into_comps = if held {
                 vec![(into, Transform::default(), 1.0)]
             } else {
                 made[made_before..]
@@ -7236,19 +7297,211 @@ impl Session {
             replaced.push((id, (node.transform, node.opacity), into_comps));
         }
         if apply && !cmds.is_empty() {
-            cmds.extend(self.stand_ins_let_go(&cut_away));
-            // Each in turn, over the comps as the one before left them.
-            let mut comps = self.doc.comps().to_vec();
-            for (id, now, into) in &replaced {
-                if let Some(next) = Self::comps_carried_onto(&comps, *now, *id, into) {
-                    comps = next;
-                }
-            }
-            if comps.as_slice() != self.doc.comps() {
-                cmds.push(Command::SetComps { comps });
-            }
-            self.apply_labeled(Command::Batch(cmds), Some("Cut with the knife".into()))?;
+            self.cut_up(cmds, &cut_away, &replaced, "Cut with the knife")?;
         }
+        Ok(made)
+    }
+
+    /// The step that puts pieces in place of the shapes they were cut from,
+    /// into the comps as the shapes were.
+    fn cut_up(
+        &mut self,
+        mut cmds: Vec<Command>,
+        cut_away: &[NodeId],
+        replaced: &[CutInto],
+        label: &str,
+    ) -> Result<(), EngineError> {
+        cmds.extend(self.stand_ins_let_go(cut_away));
+        // Each in turn, over the comps as the one before left them.
+        let mut comps = self.doc.comps().to_vec();
+        for (id, now, into) in replaced {
+            if let Some(next) = Self::comps_carried_onto(&comps, *now, *id, into) {
+                comps = next;
+            }
+        }
+        if comps.as_slice() != self.doc.comps() {
+            cmds.push(Command::SetComps { comps });
+        }
+        self.apply_labeled(Command::Batch(cmds), Some(label.to_string()))
+    }
+
+    /// The picked shapes cut up where their outlines cross, as Illustrator's
+    /// Divide has it: each piece of what shows a shape of its own, with the
+    /// look of the topmost shape there, and nothing lying under another.
+    /// Answers the pieces.
+    pub fn divide_nodes(&mut self, ids: &[NodeId]) -> Result<Vec<NodeId>, EngineError> {
+        use chitrakar_render::boolean::{combine_or_nudge, told_apart, BoolOp};
+        let (parent, siblings, ordered) = self.combine_checks(ids)?;
+        for id in &ordered {
+            let node = self.doc.node(*id)?;
+            let held = siblings
+                .iter()
+                .position(|s| s == id)
+                .and_then(|at| siblings.get(at + 1))
+                .is_some_and(|s| {
+                    !ordered.contains(s) && self.doc.node(*s).is_ok_and(|n| n.clipped)
+                });
+            let why = if node.mask.is_some() {
+                "is masked, and its pieces would not be: remove the mask first"
+            } else if node.clipped {
+                "is clipped to the layer under it: unclip it first"
+            } else if held {
+                "has a layer clipped to it, which its pieces could not hold: unclip that first"
+            } else {
+                continue;
+            };
+            return Err(EngineError::BadCommand(format!(
+                "\u{201c}{}\u{201d} {why}",
+                node.name
+            )));
+        }
+        let page = chitrakar_render::ancestor_space(&self.doc, ordered[0]).max_scale();
+        let k = combining_scale(page);
+        let carry = |t: Transform, p: [f32; 2], k: f32| {
+            [
+                (t.a * p[0] + t.c * p[1] + t.e) * k,
+                (t.b * p[0] + t.d * p[1] + t.f) * k,
+            ]
+        };
+        let mut outlines: Vec<Vec<Ring>> = Vec::new();
+        for id in &ordered {
+            let node = self.doc.node(*id)?;
+            let NodeKind::Vector { shape, .. } = &node.kind else {
+                continue;
+            };
+            let t = node.transform;
+            let rings: Vec<Ring> = chitrakar_render::shape_rings_at(shape, page * t.max_scale())
+                .into_iter()
+                .map(|ring| ring.into_iter().map(|p| carry(t, p, k)).collect())
+                .collect();
+            outlines.push(told_apart(&rings));
+        }
+        let box_of = |rings: &[Ring]| {
+            rings
+                .iter()
+                .flatten()
+                .fold([f32::MAX, f32::MAX, f32::MIN, f32::MIN], |b, p| {
+                    [
+                        b[0].min(p[0]),
+                        b[1].min(p[1]),
+                        b[2].max(p[0]),
+                        b[3].max(p[1]),
+                    ]
+                })
+        };
+        let apart = |a: &[Ring], b: &[Ring]| {
+            let (a, b) = (box_of(a), box_of(b));
+            a[0] >= b[2] || b[0] >= a[2] || a[1] >= b[3] || b[1] >= a[3]
+        };
+        let cut = |a: &[Ring], b: &[Ring], op: BoolOp| {
+            combine_or_nudge(a, b, op).ok_or_else(|| {
+                EngineError::BadCommand(
+                    "these outlines cannot be divided where they meet: move one a little".into(),
+                )
+            })
+        };
+        let mut work = self.doc.clone();
+        let (mut cmds, mut made) = (Vec::new(), Vec::new());
+        let mut replaced: Vec<CutInto> = Vec::new();
+        let mut met = false;
+        for (i, id) in ordered.iter().enumerate() {
+            // What shows of it, and that by what it lies over.
+            let mut parts = vec![outlines[i].clone()];
+            for (j, other) in outlines.iter().enumerate() {
+                if i == j {
+                    continue;
+                }
+                let mut next = Vec::new();
+                for part in parts {
+                    if apart(&part, other) {
+                        next.push(part);
+                        continue;
+                    }
+                    let out = cut(&part, other, BoolOp::Subtract)?;
+                    let within = cut(&part, other, BoolOp::Intersect)?;
+                    met |= !within.is_empty();
+                    // (Under the other, it does not show.)
+                    let within = if j > i { Vec::new() } else { within };
+                    next.extend([out, within].into_iter().filter(|p| !p.is_empty()));
+                }
+                parts = next;
+            }
+            let node = work.node(*id)?.clone();
+            let t = node.transform;
+            let Some(own) = chitrakar_render::invert(t) else {
+                return Err(EngineError::BadCommand(format!(
+                    "\u{201c}{}\u{201d} is squashed flat, and cannot be divided",
+                    node.name
+                )));
+            };
+            let seen = page * t.max_scale();
+            // The curves of them all, in this one's space: it is cut along
+            // the others'.
+            let mut known = Vec::new();
+            for other in &ordered {
+                let n = self.doc.node(*other)?;
+                let NodeKind::Vector { shape, .. } = &n.kind else {
+                    continue;
+                };
+                let to = own.compose(n.transform);
+                known.extend(
+                    chitrakar_render::shape_curves_at(shape, page * n.transform.max_scale())
+                        .into_iter()
+                        .map(|c| chitrakar_render::fit::Known {
+                            curve: c.curve.map(|p| carry(to, p, 1.0)),
+                            points: c.points.into_iter().map(|p| carry(to, p, 1.0)).collect(),
+                        }),
+                );
+            }
+            let mut index = work
+                .children_of(parent)?
+                .iter()
+                .position(|c| c == id)
+                .unwrap_or(0);
+            let first = made.len();
+            for piece in parts.into_iter().flat_map(pieces_of) {
+                // (Not the sliver left along an edge two of them share.)
+                if ring_area(&piece[0]) * (page / k).powi(2) < 0.02 {
+                    continue;
+                }
+                if made.len() >= 1000 {
+                    return Err(EngineError::BadCommand(
+                        "these shapes would come apart in more than a thousand pieces: divide fewer at a time".into(),
+                    ));
+                }
+                let piece: Vec<Ring> = piece
+                    .into_iter()
+                    .map(|r| {
+                        r.into_iter()
+                            .map(|p| carry(own, [p[0] / k, p[1] / k], 1.0))
+                            .collect()
+                    })
+                    .collect();
+                let add = Command::AddNode {
+                    parent,
+                    index,
+                    node: Box::new(cut_of(&node, &piece, &known, 0.25 / seen.max(1e-6))),
+                };
+                work.apply(add.clone())?;
+                made.push(work.children_of(parent)?[index]);
+                cmds.push(add);
+                index += 1;
+            }
+            let remove = Command::RemoveNode { id: *id };
+            work.apply(remove.clone())?;
+            cmds.push(remove);
+            let into = made[first..]
+                .iter()
+                .filter_map(|m| work.node(*m).ok().map(|n| (*m, n.transform, n.opacity)))
+                .collect();
+            replaced.push((*id, (node.transform, node.opacity), into));
+        }
+        if !met {
+            return Err(EngineError::BadCommand(
+                "these shapes do not overlap, so there is nothing to divide".into(),
+            ));
+        }
+        self.cut_up(cmds, &ordered, &replaced, "Divide shapes")?;
         Ok(made)
     }
 
@@ -7413,6 +7666,9 @@ impl Session {
                     );
                     let mut s = if t < 0.5 { x.clone() } else { y.clone() };
                     s.color = blended_color(&x.color, &y.color, t);
+                    if let (Some(p), Some(q)) = (&x.gradient, &y.gradient) {
+                        s.gradient = Some(Box::new(blended_gradient(p, q, t)));
+                    }
                     s.width = x.width * scale_a + (y.width * scale_b - x.width * scale_a) * t;
                     Some(s)
                 }
@@ -9911,13 +10167,221 @@ impl Session {
                 e: tx + x0 * (1.0 - sx),
                 f: ty + y0 * (1.0 - sy),
             };
+            let transform = outer.compose(kid.transform);
+            // A box stretched with the frame is a box of another size, its
+            // border and its corners what they were.
+            // (Not where a comp keeps a place for it, which is a stretch.)
+            if sx != sy && self.doc.comps().is_empty() {
+                let given = match &kid.kind {
+                    NodeKind::Group => self.group_resized(child, transform),
+                    _ => Self::given_size(kid, child, transform, Self::border_round(kid)),
+                };
+                if let Some(Command::Batch(given)) = given {
+                    cmds.extend(given);
+                    Self::carry_mask_and_effects(kid, child, outer, &mut cmds);
+                    continue;
+                }
+            }
             cmds.push(Command::SetTransform {
                 id: child,
-                transform: outer.compose(kid.transform),
+                transform,
             });
             Self::carry_mask_and_effects(kid, child, outer, &mut cmds);
         }
         Ok(cmds)
+    }
+
+    /// A shape stretched more one way than the other, as the shape made that
+    /// size: its border as wide as it was and its corners as round, where the
+    /// stretch made a field three times as wide with sides three times as
+    /// thick and oval corners. `transform` is the one that would stretch it,
+    /// and `round` how much of its box on each side (left, top, right, bottom,
+    /// in its own units) is the border, which stays. `None` where it is no such
+    /// shape or stretch, and is scaled as anything is.
+    fn given_size(
+        node: &chitrakar_doc::Node,
+        id: NodeId,
+        transform: Transform,
+        round: [f32; 4],
+    ) -> Option<Command> {
+        let NodeKind::Vector {
+            shape,
+            fill,
+            stroke,
+            gradient,
+        } = &node.kind
+        else {
+            return None;
+        };
+        let m = chitrakar_render::invert(node.transform)?.compose(transform);
+        let level = m.b.abs() < 1e-4 && m.c.abs() < 1e-4 && m.a > 0.0 && m.d > 0.0;
+        if !level || (m.a - m.d).abs() < 1e-4 * m.a.max(m.d) {
+            return None;
+        }
+        let (x0, y0, x1, y1) = chitrakar_render::gradient_box(shape);
+        let (w, h) = (x1 - x0, y1 - y0);
+        if !(w > 1e-3 && h > 1e-3) {
+            return None;
+        }
+        let [l, t, r, b] = round;
+        let (left, right) = (m.a * (x0 - l) + m.e + l, m.a * (x1 + r) + m.e - r);
+        let (top, bottom) = (m.d * (y0 - t) + m.f + t, m.d * (y1 + b) + m.f - b);
+        let (nw, nh) = ((right - left).max(0.1), (bottom - top).max(0.1));
+        let (kx, ky) = (nw / w, nh / h);
+        let shape = match shape {
+            VectorShape::Rect { radius, .. } => VectorShape::Rect {
+                width: nw,
+                height: nh,
+                radius: *radius,
+            },
+            VectorShape::Ellipse { .. } => VectorShape::Ellipse {
+                rx: 0.5 * nw,
+                ry: 0.5 * nh,
+            },
+            // A drawn outline with no border is as well off stretched.
+            VectorShape::Path {
+                points,
+                handles,
+                closed,
+                smooth,
+                subpaths,
+            } if stroke.as_ref().is_some_and(|s| s.width > 0.0) => {
+                let at = |p: &[f32; 2]| [(p[0] - x0) * kx, (p[1] - y0) * ky];
+                let by = |h: &[f32; 4]| [h[0] * kx, h[1] * ky, h[2] * kx, h[3] * ky];
+                VectorShape::Path {
+                    points: points.iter().map(at).collect(),
+                    handles: handles.iter().map(by).collect(),
+                    closed: *closed,
+                    smooth: *smooth,
+                    subpaths: subpaths
+                        .iter()
+                        .map(|r| chitrakar_doc::Ring {
+                            points: r.points.iter().map(at).collect(),
+                            handles: r.handles.iter().map(by).collect(),
+                        })
+                        .collect(),
+                }
+            }
+            VectorShape::Polygon {
+                rx,
+                ry,
+                points,
+                inner,
+                corner,
+            } if stroke.as_ref().is_some_and(|s| s.width > 0.0) || *corner > 0.0 => {
+                // (Its corners seldom reach all round the box it is said to
+                // be in, and rounded ones less: made, measured, and put right
+                // by what it missed.)
+                let made = |kx: f32, ky: f32| VectorShape::Polygon {
+                    rx: rx * kx,
+                    ry: ry * ky,
+                    points: *points,
+                    inner: *inner,
+                    corner: *corner,
+                };
+                let (mut kx, mut ky) = (kx, ky);
+                for _ in 0..4 {
+                    let (x0, y0, x1, y1) = chitrakar_render::gradient_box(&made(kx, ky));
+                    kx *= nw / (x1 - x0).max(1e-3);
+                    ky *= nh / (y1 - y0).max(1e-3);
+                }
+                made(kx, ky)
+            }
+            _ => return None,
+        };
+        // (Where its box begins in its own units: a polygon's is not at 0.)
+        let (x0, y0, ..) = chitrakar_render::gradient_box(&shape);
+        let (left, top) = (left - x0, top - y0);
+        Some(Command::Batch(vec![
+            Command::SetKind {
+                id,
+                kind: Box::new(NodeKind::Vector {
+                    shape,
+                    fill: fill.clone(),
+                    stroke: stroke.clone(),
+                    gradient: gradient.clone(),
+                }),
+            },
+            Command::SetTransform {
+                id,
+                transform: node.transform.compose(Transform::translation(left, top)),
+            },
+        ]))
+    }
+
+    /// [`Self::given_size`] of a layer as it is, for a side pulled or a width
+    /// typed: `bordered` where the box that was pulled takes its border in.
+    /// Not where it wears a mask, which is stretched with it, nor where comps
+    /// are kept, whose places for it are stretches.
+    pub fn resized(&self, id: NodeId, transform: Transform, bordered: bool) -> Option<Command> {
+        let node = self.doc.node(id).ok().filter(|n| n.mask.is_none())?;
+        if !self.doc.comps().is_empty() {
+            return None;
+        }
+        if matches!(node.kind, NodeKind::Group) {
+            return self.group_resized(id, transform);
+        }
+        let round = match bordered {
+            true => Self::border_round(node),
+            false => [0.0; 4],
+        };
+        Self::given_size(node, id, transform, round)
+    }
+
+    /// A group stretched more one way than the other, as what is in it made
+    /// that size, each box in it keeping its border (`given_size`) and the
+    /// group its own transform. `None` where it holds no such box, or anything
+    /// with a size or a place of its own that a stretch has to carry whole.
+    fn group_resized(&self, id: NodeId, transform: Transform) -> Option<Command> {
+        let by = chitrakar_render::invert(self.doc.node(id).ok()?.transform)?.compose(transform);
+        let level = by.b.abs() < 1e-4 && by.c.abs() < 1e-4 && by.a > 0.0 && by.d > 0.0;
+        if !level || (by.a - by.d).abs() < 1e-4 * by.a.max(by.d) {
+            return None;
+        }
+        let mut cmds = Vec::new();
+        let mut any = false;
+        for &child in self.doc.children_of(id).ok()? {
+            let kid = self.doc.node(child).ok()?;
+            let to = by.compose(kid.transform);
+            let given = match &kid.kind {
+                NodeKind::Artboard { .. }
+                | NodeKind::Instance { .. }
+                | NodeKind::Filter(_)
+                | NodeKind::Adjustment(_) => return None,
+                // (Turned inside it, a group is stretched aslant.)
+                NodeKind::Group => self.group_resized(child, to),
+                _ => Self::given_size(kid, child, to, Self::border_round(kid)),
+            };
+            any |= given.is_some();
+            match given {
+                Some(Command::Batch(given)) => cmds.extend(given),
+                _ => cmds.push(Command::SetTransform {
+                    id: child,
+                    transform: to,
+                }),
+            }
+            Self::carry_mask_and_effects(kid, child, by, &mut cmds);
+        }
+        any.then_some(Command::Batch(cmds))
+    }
+
+    /// How far a shape's border reaches past its outline, on each side.
+    fn border_round(node: &chitrakar_doc::Node) -> [f32; 4] {
+        match &node.kind {
+            NodeKind::Vector {
+                shape,
+                stroke: Some(s),
+                ..
+            } if s.width > 0.0 => {
+                let side = match chitrakar_doc::stroke_align(shape, s) {
+                    chitrakar_doc::StrokeAlign::Inside => 0.0,
+                    chitrakar_doc::StrokeAlign::Centre => 0.5 * s.width,
+                    chitrakar_doc::StrokeAlign::Outside => s.width,
+                };
+                [side; 4]
+            }
+            _ => [0.0; 4],
+        }
     }
 
     /// A layer's mask and its effects' offsets taken along by a move
@@ -12386,7 +12850,11 @@ impl Session {
                         height: r.height,
                         rgba8: r.rgba8.clone(),
                         capture: r.capture.clone(),
+                        inks: r.inks.clone(),
                     });
+                    if let Some(o) = r.inks.as_ref().and_then(|i| self.doc.original(i)) {
+                        originals.push((o.name.clone(), o.bytes.clone()));
+                    }
                 }
             }
         };
@@ -12453,6 +12921,9 @@ impl Session {
             };
             if let Some(capture) = &picture.capture {
                 self.doc.set_capture(&id, capture.clone());
+            }
+            if let Some(inks) = &picture.inks {
+                self.doc.name_inks(&id, inks.clone());
             }
         }
         for (name, bytes) in &clip.originals {
@@ -13152,6 +13623,26 @@ impl Session {
             }
         }
 
+        // A layer whose sides are on whole pixels is put on whole ones: between
+        // two others an odd one came to rest on a half, and had grey edges in
+        // every picture of it. (Lined up by an edge, it is that edge it has.)
+        if matches!(
+            mode,
+            "center-h" | "middle-v" | "distribute-h" | "distribute-v"
+        ) {
+            let whole = |v: f32| (v - v.round()).abs() < 1e-3;
+            for (id, dx, dy) in &mut deltas {
+                let Some((_, b)) = boxes.iter().find(|(k, _)| k == id) else {
+                    continue;
+                };
+                if whole(b[0]) && whole(b[2]) {
+                    *dx = (b[0] + *dx).round() - b[0].round();
+                }
+                if whole(b[1]) && whole(b[3]) {
+                    *dy = (b[1] + *dy).round() - b[1].round();
+                }
+            }
+        }
         // Moves worked out in a turned frame's axes, carried onto the page.
         if let Some((_, _, p)) = in_frame {
             for d in &mut deltas {
@@ -14737,7 +15228,83 @@ impl Session {
             .copy_region(id)
             .and_then(|()| self.paste_at(Some(parent), Some(at + clipped)));
         CLIPBOARD.with(|c| *c.borrow_mut() = kept);
-        made
+        let made = made?;
+        // Clipped as it was, to what it was: let go of, it showed what the
+        // layer under it hid.
+        if self.doc.node(id)?.clipped {
+            let held = made.iter().map(|m| Command::SetClipped {
+                id: *m,
+                clipped: true,
+            });
+            self.apply(Command::Batch(held.collect()))?;
+            self.merge_last();
+        }
+        Ok(made)
+    }
+
+    /// Whether the region picked out takes in any of a layer.
+    pub fn region_over(&self, id: NodeId) -> bool {
+        self.doc.selection().is_some() && self.region_meets(id).unwrap_or(false)
+    }
+
+    /// Whether the region picked out takes in a part of a layer and not all
+    /// of it: what the Move tool, pressed inside it, carries off.
+    pub fn region_cuts(&self, id: NodeId) -> bool {
+        let Some(region) = self.doc.selection() else {
+            return false;
+        };
+        if !self.region_meets(id).unwrap_or(false) {
+            return false;
+        }
+        // By what it covers against what the region does, on the page seen
+        // small enough to ask at every press. (By its box, a round piece
+        // carried off once was cut again at its corners by each drag, and a
+        // soft one along its edge, and left a layer of nothing behind.)
+        const SIDE: f32 = 1024.0;
+        let (w, h) = (self.doc.meta.width, self.doc.meta.height);
+        let k = (SIDE / w.max(h) as f32).min(1.0);
+        let size = [w, h].map(|v| ((v as f32 * k).ceil() as u32).max(1));
+        let small = Transform {
+            a: k,
+            d: k,
+            ..Transform::default()
+        };
+        let space = small.compose(chitrakar_render::ancestor_space(&self.doc, id));
+        let size = (size[0], size[1]);
+        let Ok(covers) = chitrakar_render::clip_coverage_at(&self.doc, id, space, size) else {
+            return false;
+        };
+        let most = covers.iter().fold(0.0f32, |m, c| m.max(*c));
+        if most <= 0.0 {
+            return false;
+        }
+        let mask = self.past_the_page(region);
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: size.0,
+            y1: size.1,
+        };
+        chitrakar_render::mask_plane_over(&self.doc, &mask, small, clip, size)
+            .iter()
+            .zip(&covers)
+            .any(|(held, c)| c / most > held + 0.1)
+    }
+
+    /// What of a layer is inside the region picked out taken off it as a layer
+    /// of its own, for the Move tool to carry: one step.
+    pub fn float_region(&mut self, id: NodeId) -> Result<Vec<NodeId>, EngineError> {
+        self.unlocked(id)?;
+        let made = self.duplicate_region(id)?;
+        if let Err(e) = self.delete_in_region(id) {
+            self.take_back()?;
+            return Err(e);
+        }
+        self.merge_last();
+        if let Some(step) = self.undo.last_mut() {
+            step.label = "Move what is picked".into();
+        }
+        Ok(made)
     }
 
     /// How much of a layer its mask shows at a point of the page: all of it,
@@ -14871,7 +15438,8 @@ impl Session {
                         of += 1.0;
                     }
                 }
-                if !whole || of < 8.0 {
+                // (In a corner of the page that is a quarter of it.)
+                if !whole || of < 4.0 {
                     continue;
                 }
                 // And what is inside against its own rim: another spot is no
@@ -15218,9 +15786,42 @@ impl Session {
         }
         let picked = self.picked_whole(id, true)?;
         let existing = self.mask_to_add_to(id)?;
-        let mask = self.selection_mask_of(id, Holding::Inside, picked, existing)?;
+        // With the spots healed on it and the red eyes put right, where any
+        // are in the region: both stand in a group that wears the region, so
+        // that what heals still finds what it is taken from. (Taken alone,
+        // the blemish was back in the piece.)
+        let over = match self.masks_stay {
+            true => Vec::new(),
+            false => self.retouching_of(id),
+        };
         let mut root = self.clip_of(id)?;
-        root.node.mask = Some(mask);
+        if over.iter().any(|o| self.region_meets(*o).unwrap_or(false)) {
+            let mask = self.selection_mask_of(id, Holding::Inside, picked, None)?;
+            let was = &mut root.node;
+            let group = Node {
+                opacity: std::mem::replace(&mut was.opacity, 1.0),
+                blend: std::mem::take(&mut was.blend),
+                effects: std::mem::take(&mut was.effects),
+                style: was.style.take(),
+                clipped: std::mem::take(&mut was.clipped),
+                mask: Some(mask),
+                ..Node::group(&was.name)
+            };
+            let mut children = vec![root];
+            for o in over {
+                children.push(self.clip_of(o)?);
+            }
+            root = ClipNode {
+                id: NodeId(u64::MAX),
+                node: group,
+                space: children[0].space,
+                framed: children[0].framed,
+                children,
+            };
+        } else {
+            let mask = self.selection_mask_of(id, Holding::Inside, picked, existing)?;
+            root.node.mask = Some(mask);
+        }
         self.to_clipboard_as(vec![root], true);
         Ok(())
     }
@@ -17499,6 +18100,7 @@ impl Session {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         let root = self.doc.root();
@@ -17958,8 +18560,9 @@ impl Session {
 
     /// Put the page back as the comp `name` kept it, in one entry: each
     /// layer it knows shown or hidden, placed and faded as it was. A
-    /// layer added since is left as it is, and one taken away is passed
-    /// over. Nothing to change is no entry at all.
+    /// layer added since is left as it is, but for an adjustment laid over
+    /// what it knows (`laid_since`), and one taken away is passed over.
+    /// Nothing to change is no entry at all.
     pub fn apply_comp(&mut self, name: &str) -> Result<bool, EngineError> {
         let comp = self
             .doc
@@ -18169,6 +18772,10 @@ impl Session {
                 remasked.push((kept.id, by));
             }
         }
+        for id in self.laid_since(comp) {
+            let visible = false;
+            cmds.push(Command::SetVisible { id, visible });
+        }
         // And every comp, this one among them, follows those moves.
         if !gone.is_empty() || !remasked.is_empty() {
             cmds.extend(self.comps_carried(|comp, kept| {
@@ -18183,6 +18790,26 @@ impl Session {
             cmds.extend(self.stand_ins_let_go(&ids));
         }
         cmds
+    }
+
+    /// The adjustments and filters showing that were laid since `comp` was
+    /// kept, over what it knows: hidden as it is shown. Left, a comp kept in
+    /// colour was black and white once that was added, and went out so.
+    fn laid_since(&self, comp: &chitrakar_doc::LayerComp) -> Vec<NodeId> {
+        let knows: std::collections::HashSet<NodeId> = comp.layers.iter().map(|l| l.id).collect();
+        let known = |id: NodeId| id == self.doc.root() || knows.contains(&id);
+        self.doc
+            .nodes()
+            .filter(|(id, n)| {
+                n.visible
+                    && matches!(n.kind, NodeKind::Adjustment(_) | NodeKind::Filter(_))
+                    && !known(**id)
+                    && self.doc.parent_of(**id).is_some_and(known)
+                    // (Not one clipped to something new, which it is part of.)
+                    && clip_base(&self.doc, **id).is_none_or(known)
+            })
+            .map(|(id, _)| *id)
+            .collect()
     }
 
     /// What carries a layer's mask back to where a comp kept it, where the
@@ -18349,7 +18976,7 @@ impl Session {
                         }
                     },
                     Err(_) => true,
-                })
+                }) && self.laid_since(comp).is_empty()
             })
     }
 
@@ -18613,17 +19240,97 @@ impl Session {
             .map(|_| ())
     }
 
+    /// A mirrored copy of the layers beside them: to their right, or under
+    /// them, edge to edge, as the other half of a badge drawn by halves.
+    pub fn mirror_copies(
+        &mut self,
+        ids: &[NodeId],
+        horizontal: bool,
+    ) -> Result<Vec<NodeId>, EngineError> {
+        let copies = self.duplicate_nodes(ids, false)?;
+        let done = self.flip_nodes(&copies, horizontal).and_then(|()| {
+            self.merge_last();
+            let boxed = self.boxed_only(&self.without_nested(&copies));
+            let mut all = [f32::MAX, f32::MAX, f32::MIN, f32::MIN];
+            let parent = boxed.first().and_then(|id| self.doc.parent_of(*id));
+            let space = |s: &Self, id| chitrakar_render::ancestor_space(&s.doc, id);
+            // Along the sides of the turned group they are in, as they are
+            // flipped there.
+            let turned = boxed.first().is_some_and(|id| {
+                let t = space(self, *id);
+                t.b.abs() > 1e-6 || t.c.abs() > 1e-6
+            }) && boxed.iter().all(|id| self.doc.parent_of(*id) == parent);
+            for id in &boxed {
+                let b = if turned {
+                    match chitrakar_render::occupied_bounds_in_parent_space(&self.doc, *id) {
+                        Ok(Bounds::Rect(x0, y0, x1, y1)) => Some([x0, y0, x1, y1]),
+                        _ => None,
+                    }
+                } else {
+                    self.shown_bounds_of(*id)
+                        .map(|b| [b[0], b[1], b[0] + b[2], b[1] + b[3]])
+                };
+                if let Some(b) = b {
+                    all = [
+                        all[0].min(b[0]),
+                        all[1].min(b[1]),
+                        all[2].max(b[2]),
+                        all[3].max(b[3]),
+                    ];
+                }
+            }
+            let by = if horizontal {
+                [all[2] - all[0], 0.0]
+            } else {
+                [0.0, all[3] - all[1]]
+            };
+            let mut cmds = Vec::new();
+            for id in boxed {
+                let t = self.doc.node(id)?.transform;
+                let [dx, dy] = if turned {
+                    by
+                } else {
+                    let a = space(self, id);
+                    let det = a.a * a.d - a.b * a.c;
+                    if det.abs() < 1e-9 {
+                        continue;
+                    }
+                    [
+                        (a.d * by[0] - a.c * by[1]) / det,
+                        (a.a * by[1] - a.b * by[0]) / det,
+                    ]
+                };
+                cmds.push(Command::SetTransform {
+                    id,
+                    transform: Transform {
+                        e: t.e + dx,
+                        f: t.f + dy,
+                        ..t
+                    },
+                });
+            }
+            self.apply(Command::Batch(cmds))?;
+            self.merge_last();
+            Ok(())
+        });
+        if let Err(e) = done {
+            self.take_back()?;
+            return Err(e);
+        }
+        Ok(copies)
+    }
+
     /// Mirror layers about their shared box — left for right, or top for
-    /// bottom — as one undo step. The box is the union of the picked
-    /// layers' document-space bounds, so a pair flips as a pair and a
-    /// single layer flips in place. A layer's transform is written in its
-    /// parent's space, so the document-space mirror is carried through
-    /// the ancestors and back.
+    /// bottom — as one undo step. The box is the union of what the picked
+    /// layers show on the page, so a pair flips as a pair and a single layer
+    /// flips in place, one cut out by a mask as what is left of it does. A
+    /// layer's transform is written in its parent's space, so the
+    /// document-space mirror is carried through the ancestors and back.
     pub fn flip_nodes(&mut self, ids: &[NodeId], horizontal: bool) -> Result<(), EngineError> {
         let ids = &self.boxed_only(&self.without_nested(ids))[..];
         let boxes: Vec<(NodeId, [f32; 4])> = ids
             .iter()
-            .filter_map(|id| self.bounds_of(*id).map(|b| (*id, b)))
+            .filter_map(|id| self.shown_bounds_of(*id).map(|b| (*id, b)))
             .collect();
         if boxes.is_empty() {
             return Err(EngineError::BadCommand("nothing to flip".into()));
@@ -22639,6 +23346,7 @@ impl Session {
         if let Some(capture) = chitrakar_codecs::exif::capture_of(bytes) {
             self.doc.set_capture(&resource_id, capture);
         }
+        self.keep_inks(&resource_id, width, height, img.inks);
         let whole = [0.0, 0.0, was.width as f32, was.height as f32];
         // What shows of the old one: all of it, or the shape it is cut to.
         let cut = node
@@ -22788,6 +23496,7 @@ impl Session {
                 width,
                 height,
                 rgba8,
+                inks: None,
             },
             name,
         )
@@ -23227,6 +23936,21 @@ impl Session {
 
     /// [`Session::place_picture`], saying where the picture was developed
     /// from when it was.
+    /// The inks a picture came with kept beside it, where there is room.
+    fn keep_inks(
+        &mut self,
+        id: &str,
+        width: u32,
+        height: u32,
+        inks: Option<chitrakar_codecs::inks::Inks>,
+    ) {
+        if let Some(inks) = inks.filter(|i| chitrakar_render::can_have(i.cmyk.len())) {
+            if let Some(kept) = inks.kept(id, width, height) {
+                self.doc.set_inks(id, kept);
+            }
+        }
+    }
+
     fn place_developed(
         &mut self,
         img: chitrakar_codecs::SourceImage,
@@ -23261,6 +23985,21 @@ impl Session {
         }
         let root = self.doc.root();
         let index = self.doc.children_of(root)?.len();
+        // A picture in ink opened on its own is a document for its press.
+        // Placed on a page for none, or for another, its inks are kept all
+        // the same, and that is said.
+        if let Some(inks) = &img.inks {
+            let alone = index == 0 && self.undo.is_empty() && !self.page_kept;
+            if alone && self.doc.cmyk_profile_bytes().is_none() {
+                let _ = self.set_cmyk_profile(inks.icc.clone());
+            }
+            if self.doc.cmyk_profile_bytes() != Some(&inks.icc[..]) {
+                self.import_notes.push(
+                    "it is in CMYK, for a press this document has not got the profile of: with the same profile put in (Page › Load press profile), a PDF writes its inks as they came".into(),
+                );
+            }
+        }
+        self.keep_inks(&resource_id, width, height, img.inks);
         let id = self.doc.peek_next_id();
         let mut node = Node::raster(
             name,
@@ -26373,6 +27112,7 @@ mod tests {
             width,
             height: img.height,
             rgba8: img.rgba8.clone(),
+            inks: None,
         };
         let img = s.raw_develop(&settings).unwrap();
         let elsewhere = s
@@ -26959,6 +27699,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             let index = session.document().children_of(root).unwrap().len();
@@ -27100,6 +27841,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::Arrow,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         s.apply(Command::AddNode {
@@ -27153,6 +27895,7 @@ mod tests {
                         start_marker: start,
                         end_marker: end,
                         miter: None,
+                        gradient: None,
                     });
                 }
                 Box::new(n)
@@ -27235,6 +27978,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             Box::new(n)
@@ -27332,6 +28076,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             n.transform = Transform::translation(at[0], at[1]);
@@ -27481,6 +28226,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         n.transform = Transform::translation(20.0, 40.0);
@@ -28904,6 +29650,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -29384,6 +30131,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         s.apply(Command::SetKind {
@@ -29797,6 +30545,7 @@ mod tests {
                     start_marker: chitrakar_doc::Marker::None,
                     end_marker: chitrakar_doc::Marker::None,
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -30002,6 +30751,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -30077,6 +30827,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }
@@ -31427,6 +32178,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     rgba8: [90u8, 120, 150, 255].repeat(4),
+                    inks: None,
                 },
                 "pic.png",
                 None,
@@ -31471,6 +32223,7 @@ mod tests {
                         width: 2,
                         height: 2,
                         rgba8: [90u8, 120, 150, 255].repeat(4),
+                        inks: None,
                     },
                     "shot.CR2",
                     Some(Developed {
@@ -31565,6 +32318,7 @@ mod tests {
                     width: 2,
                     height: 2,
                     rgba8: [90u8, 120, 150, 255].repeat(4),
+                    inks: None,
                 },
                 "shot.CR2",
                 Some(Developed {
@@ -31867,7 +32621,7 @@ mod tests {
                 ),
             )
             .unwrap();
-        assert!(session.comp_showing("A"));
+        assert!(!session.comp_showing("A"), "it was kept without the work");
         session
             .apply(Command::SetTransform {
                 id: wrap,
@@ -32413,6 +33167,8 @@ mod tests {
         // By the page's edge it still finds somewhere on the page.
         let [ex, ey] = s.heal_from(4.0, 4.0, 9.0).unwrap();
         assert!(4.0 + ex >= 9.0 && 4.0 + ey >= 9.0, "{ex},{ey}");
+        // And in its very corner, with a wide brush.
+        assert!(s.heal_from(1.0, 1.0, 18.0).is_some());
         // And a brush as wide as the page has nowhere to take from.
         assert_eq!(s.heal_from(150.0, 100.0, 140.0), None);
     }
@@ -34601,6 +35357,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         s.apply(Command::SetKind {
@@ -38655,6 +39412,7 @@ mod tests {
             start_marker: Default::default(),
             end_marker: Default::default(),
             miter: None,
+            gradient: None,
         };
         let blue = AuthoredColor::Srgb {
             r: 0.1,
@@ -38844,6 +39602,7 @@ mod tests {
             start_marker: Default::default(),
             end_marker: Default::default(),
             miter: None,
+            gradient: None,
         };
         let mut session = Session::new(160, 120, chitrakar_color::ColorMode::Rgb);
         let root = session.document().root();
@@ -39225,6 +39984,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         let zig = add(&mut session, zig);
@@ -40592,6 +41352,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::AddNode {
@@ -40759,6 +41520,7 @@ mod tests {
             start_marker: Default::default(),
             end_marker: Default::default(),
             miter: None,
+            gradient: None,
         };
         session
             .apply(Command::SetKind {
@@ -41517,6 +42279,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         let adjust = Node::adjustment("adjust", chitrakar_doc::Adjustment::Exposure { stops: 1.0 });
@@ -41702,6 +42465,7 @@ mod tests {
                         start_marker: Default::default(),
                         end_marker: Default::default(),
                         miter: None,
+                        gradient: None,
                     });
                 }
                 s.apply(Command::SetKind {
@@ -42901,6 +43665,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -43049,6 +43814,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -45071,6 +45837,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                 });
             }
             s.apply(Command::SetKind {
@@ -45250,6 +46017,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         s.apply(Command::AddNode {
@@ -49089,6 +49857,7 @@ mod tests {
                     start_marker: Default::default(),
                     end_marker: Default::default(),
                     miter: None,
+                    gradient: None,
                     align: None,
                 });
             }
@@ -50539,6 +51308,569 @@ mod tests {
         );
     }
 
+    /// A line painted with a gradient keeps its colours where they are as it
+    /// is made a shape, and as its shape is combined with another.
+    #[test]
+    fn a_lines_gradient_stays_where_it_lies() {
+        let build = || {
+            let mut s = Session::new(120, 80, ColorMode::Rgb);
+            let id = add_rect(&mut s, "box", 60.0, 40.0);
+            let mut node = s.document().node(id).unwrap().clone();
+            if let NodeKind::Vector { fill, stroke, .. } = &mut node.kind {
+                *fill = None;
+                *stroke = Some(
+                    serde_json::from_str(
+                        r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":10,
+                        "gradient":{"Linear":{"from":[0,0],"to":[1,0],"stops":[
+                        {"offset":0,"color":{"Srgb":{"r":1,"g":0,"b":0,"a":1}}},
+                        {"offset":1,"color":{"Srgb":{"r":0,"g":0,"b":1,"a":1}}}]}}}"#,
+                    )
+                    .unwrap(),
+                );
+            }
+            s.apply(Command::SetKind {
+                id,
+                kind: Box::new(node.kind),
+            })
+            .unwrap();
+            let t = Transform::translation(20.0, 20.0);
+            s.apply(Command::SetTransform { id, transform: t }).unwrap();
+            (s, id)
+        };
+        let (mut s, id) = build();
+        let was = s.render().unwrap();
+        let (left, right) = (was.get(24, 40).to_srgb8(), was.get(76, 40).to_srgb8());
+        assert!(left[0] > 200 && left[2] < 120, "{left:?}");
+        assert!(right[2] > 200 && right[0] < 120, "{right:?}");
+        // Saved and opened, it is that still.
+        let again = Session::load(&s.save().unwrap()).unwrap();
+        assert_eq!(again.render().unwrap().to_srgb8(), was.to_srgb8());
+        s.outline_stroke(id).unwrap();
+        let now = s.render().unwrap();
+        for (x, y) in [(24, 40), (50, 24), (76, 40), (50, 56)] {
+            let (a, b) = (was.get(x, y).to_srgb8(), now.get(x, y).to_srgb8());
+            let off = (0..4).map(|k| a[k].abs_diff(b[k])).max().unwrap();
+            assert!(off <= 2, "{a:?} {b:?} at {x}, {y}");
+        }
+    }
+
+    /// Two discs and a box under them divided: each piece where it was, in the
+    /// colour seen there, none over another, in one step.
+    #[test]
+    fn divided_shapes_cover_what_they_covered() {
+        let mut s = Session::new(200, 120, ColorMode::Rgb);
+        let ids: Vec<NodeId> = [
+            (
+                VectorShape::Rect {
+                    width: 120.0,
+                    height: 50.0,
+                    radius: Default::default(),
+                },
+                40.0,
+                55.0,
+                0xff8800ffu32,
+            ),
+            (
+                VectorShape::Ellipse { rx: 40.0, ry: 40.0 },
+                20.0,
+                10.0,
+                0x3366ffff,
+            ),
+            (
+                VectorShape::Ellipse { rx: 40.0, ry: 40.0 },
+                70.0,
+                10.0,
+                0x22aa55ff,
+            ),
+        ]
+        .into_iter()
+        .map(|(shape, x, y, c)| {
+            let id = add_rect(&mut s, "r", 10.0, 10.0);
+            let c = c.to_be_bytes().map(|v| v as f32 / 255.0);
+            let kind = NodeKind::Vector {
+                shape,
+                fill: Some(AuthoredColor::Srgb {
+                    r: c[0],
+                    g: c[1],
+                    b: c[2],
+                    a: c[3],
+                }),
+                stroke: None,
+                gradient: None,
+            };
+            let kind = Box::new(kind);
+            s.apply(Command::SetKind { id, kind }).unwrap();
+            let transform = Transform::translation(x, y);
+            s.apply(Command::SetTransform { id, transform }).unwrap();
+            id
+        })
+        .collect();
+        let before = s.render().unwrap().to_srgb8();
+        let steps = s.undo.len();
+        let made = s.divide_nodes(&ids).unwrap();
+        // The discs' two crescents and their lens, each cut in two by the box,
+        // and what is left of the box under them.
+        assert_eq!(s.undo.len(), steps + 1);
+        assert_eq!(made.len(), 7);
+        let after = s.render().unwrap().to_srgb8();
+        let off = before
+            .chunks(4)
+            .zip(after.chunks(4))
+            .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| a.abs_diff(*b) > 60))
+            .count();
+        assert!(off < 300, "{off} pixels differ, all along the seams");
+        for (i, a) in made.iter().enumerate() {
+            for b in &made[i + 1..] {
+                assert!(s.boolean_nodes(&[*a, *b], "intersect").is_err(), "{i}");
+            }
+        }
+        s.undo().unwrap();
+        assert_eq!(s.render().unwrap().to_srgb8(), before);
+        assert!(s.divide_nodes(&ids[..1]).is_err());
+    }
+
+    /// Carried off by the Move tool, what is inside a region is a layer of its
+    /// own and gone from the one it was of; a region over all of a layer, or
+    /// none of it, cuts nothing.
+    #[test]
+    fn what_a_region_holds_is_carried_off() {
+        let mut s = Session::new(100, 60, ColorMode::Rgb);
+        let id = add_rect(&mut s, "r", 60.0, 40.0);
+        let transform = Transform::translation(10.0, 10.0);
+        s.apply(Command::SetTransform { id, transform }).unwrap();
+        let before = s.render().unwrap().to_srgb8();
+        let region = |s: &mut Session, x: f32, w: f32| {
+            let selection = Some(Box::new(chitrakar_doc::Mask {
+                feather: 0.0,
+                invert: false,
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: w,
+                        height: 50.0,
+                        radius: Default::default(),
+                    },
+                    transform: Transform::translation(x, 5.0),
+                },
+            }));
+            s.apply(Command::SetSelection { selection }).unwrap();
+            s.region_cuts(id)
+        };
+        assert!(!region(&mut s, 80.0, 15.0));
+        assert!(!region(&mut s, 5.0, 75.0));
+        assert!(region(&mut s, 5.0, 25.0));
+        let steps = s.undo.len();
+        let made = s.float_region(id).unwrap();
+        assert_eq!((made.len(), s.undo.len()), (1, steps + 1));
+        assert_eq!(
+            s.render().unwrap().to_srgb8(),
+            before,
+            "nothing has moved yet"
+        );
+        let t = s.doc.node(made[0]).unwrap().transform;
+        s.apply(Command::SetTransform {
+            id: made[0],
+            transform: Transform { f: t.f + 50.0, ..t },
+        })
+        .unwrap();
+        let px = s.render().unwrap().to_srgb8();
+        let clear = |x: usize, y: usize| px[(y * 100 + x) * 4 + 3] == 0;
+        assert!(clear(15, 30) && !clear(50, 30));
+    }
+
+    /// Carried off once, a round piece and a soft one go on whole, a lasso
+    /// round a round thing cuts nothing, and a piece of a clipped layer goes
+    /// on being clipped.
+    #[test]
+    fn a_piece_carried_off_is_not_cut_again() {
+        let round = |rx: f32, feather: f32, x: f32| chitrakar_doc::Mask {
+            feather,
+            invert: false,
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Ellipse { rx, ry: rx },
+                transform: Transform::translation(x, 10.0),
+            },
+        };
+        for feather in [0.0, 4.0] {
+            let mut s = Session::new(200, 100, ColorMode::Rgb);
+            let id = add_rect(&mut s, "photograph", 200.0, 100.0);
+            let pick = |s: &mut Session, mask| {
+                let selection = Some(Box::new(mask));
+                s.apply(Command::SetSelection { selection }).unwrap();
+            };
+            pick(&mut s, round(30.0, feather, 20.0));
+            assert!(s.region_cuts(id));
+            let piece = s.float_region(id).unwrap()[0];
+            assert!(!s.region_cuts(piece), "feathered by {feather}");
+            let t = s.doc.node(piece).unwrap().transform;
+            s.apply(Command::SetTransform {
+                id: piece,
+                transform: Transform { e: t.e + 50.0, ..t },
+            })
+            .unwrap();
+            pick(&mut s, round(30.0, feather, 70.0));
+            assert!(!s.region_cuts(piece), "feathered by {feather}, moved");
+            pick(&mut s, round(30.0, feather, 90.0));
+            assert!(s.region_cuts(piece), "another region");
+        }
+        let mut s = Session::new(200, 100, ColorMode::Rgb);
+        add_rect(&mut s, "under", 60.0, 60.0);
+        let over = add_rect(&mut s, "held", 200.0, 100.0);
+        s.apply(Command::SetClipped {
+            id: over,
+            clipped: true,
+        })
+        .unwrap();
+        let before = s.render().unwrap().to_srgb8();
+        let selection = Some(Box::new(round(30.0, 0.0, 30.0)));
+        s.apply(Command::SetSelection { selection }).unwrap();
+        let steps = s.undo.len();
+        let piece = s.float_region(over).unwrap()[0];
+        assert!(s.doc.node(piece).unwrap().clipped);
+        assert_eq!(s.undo.len(), steps + 1);
+        let after = s.render().unwrap().to_srgb8();
+        let most = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most.unwrap() <= 1, "{most:?}");
+    }
+
+    /// A piece taken of a photograph comes with the spots healed on it and the
+    /// red eyes put right, wherever they were taken from.
+    #[test]
+    fn a_piece_of_a_photograph_comes_retouched() {
+        let mut s = Session::new(400, 300, ColorMode::Rgb);
+        let mut px = Vec::new();
+        for y in 0..300i32 {
+            for x in 0..400i32 {
+                let red = (x - 90).pow(2) + (y - 90).pow(2) <= 64;
+                let mole = (x - 130).pow(2) + (y - 90).pow(2) <= 25;
+                px.extend(match (red, mole) {
+                    (true, _) => [230, 40, 40, 255],
+                    (_, true) => [60, 30, 20, 255],
+                    _ => [205, 165, (100 + x / 4) as u8, 255],
+                });
+            }
+        }
+        s.place_rendered(400, 300, px, "face").unwrap();
+        let root = s.document().root();
+        let photo = s.document().children_of(root).unwrap()[0];
+        s.fix_red_eye(root, 1, 90.0, 90.0).unwrap();
+        // From outside what is picked out below.
+        let stroke: chitrakar_doc::PaintStroke = serde_json::from_value(serde_json::json!({
+            "points": [[130.0, 90.0], [131.0, 90.0]],
+            "radii": [9.0, 9.0],
+            "color": srgb(0.0, 0.0, 0.0),
+            "source": [0.0, 100.0],
+            "heal": true,
+        }))
+        .unwrap();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 2,
+            node: Box::new(Node {
+                kind: NodeKind::Clone {
+                    strokes: vec![stroke],
+                },
+                clipped: true,
+                ..Node::group("Heal 1")
+            }),
+        })
+        .unwrap();
+        let before = s.render().unwrap().to_srgb8();
+        let at = |px: &[u8], x: usize, y: usize| px[(y * 400 + x) * 4..][..4].to_vec();
+        assert!(at(&before, 90, 90)[0] < 120 && at(&before, 130, 90)[0] > 180);
+        let selection = Some(Box::new(chitrakar_doc::Mask {
+            feather: 0.0,
+            invert: false,
+            kind: chitrakar_doc::MaskKind::Vector {
+                shape: VectorShape::Rect {
+                    width: 100.0,
+                    height: 60.0,
+                    radius: Default::default(),
+                },
+                transform: Transform::translation(70.0, 60.0),
+            },
+        }));
+        s.apply(Command::SetSelection { selection }).unwrap();
+        let steps = s.undo.len();
+        let piece = s.float_region(photo).unwrap();
+        assert_eq!((piece.len(), s.undo.len()), (1, steps + 1));
+        let held = s.render().unwrap().to_srgb8();
+        let most = before.iter().zip(&held).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most.unwrap() <= 1, "in its place, nothing has changed");
+        s.apply(Command::SetTransform {
+            id: piece[0],
+            transform: Transform::translation(150.0, 70.0),
+        })
+        .unwrap();
+        let moved = s.render().unwrap().to_srgb8();
+        for (x, y) in [(90, 90), (130, 90), (75, 65), (165, 68)] {
+            let (now, was) = (at(&moved, x + 150, y + 70), at(&before, x, y));
+            let same = now.iter().zip(&was).all(|(a, b)| a.abs_diff(*b) <= 1);
+            assert!(same, "{x}, {y}: {now:?} for {was:?}");
+            assert_eq!(at(&moved, x, y)[3], 0, "and is gone from there");
+        }
+    }
+
+    /// A comp kept before an adjustment was laid over it is shown without.
+    #[test]
+    fn a_comp_is_shown_without_an_adjustment_laid_since() {
+        let mut s = Session::new(60, 40, ColorMode::Rgb);
+        add_rect(&mut s, "r", 40.0, 30.0);
+        s.keep_comp("Colour").unwrap();
+        let colour = s.render().unwrap().to_srgb8();
+        let root = s.document().root();
+        s.apply(Command::AddNode {
+            parent: root,
+            index: 1,
+            node: Box::new(Node {
+                kind: NodeKind::Adjustment(chitrakar_doc::Adjustment::Exposure { stops: 1.0 }),
+                ..Node::group("Brighter")
+            }),
+        })
+        .unwrap();
+        add_rect(&mut s, "label", 10.0, 10.0);
+        assert!(!s.comp_showing("Colour"));
+        s.keep_comp("Brighter").unwrap();
+        assert!(s.apply_comp("Colour").unwrap() && s.comp_showing("Colour"));
+        let label = *s.document().children_of(root).unwrap().last().unwrap();
+        assert!(
+            s.document().node(label).unwrap().visible,
+            "a layer is left alone"
+        );
+        let now = s.render().unwrap().to_srgb8();
+        let i = (20 * 60 + 30) * 4;
+        assert_eq!(now[i..i + 4], colour[i..i + 4]);
+        assert!(s.apply_comp("Brighter").unwrap() && s.comp_showing("Brighter"));
+    }
+
+    /// Flipped and mirrored beside itself, a layer cut out by a mask goes by
+    /// what is left of it.
+    #[test]
+    fn a_cut_out_is_mirrored_by_what_shows() {
+        let mut s = Session::new(900, 100, ColorMode::Rgb);
+        let id = add_rect(&mut s, "photograph", 900.0, 100.0);
+        s.apply(Command::SetMask {
+            id,
+            mask: Some(Box::new(chitrakar_doc::Mask {
+                feather: 0.0,
+                invert: false,
+                kind: chitrakar_doc::MaskKind::Vector {
+                    shape: VectorShape::Rect {
+                        width: 200.0,
+                        height: 50.0,
+                        radius: Default::default(),
+                    },
+                    transform: Transform::translation(150.0, 0.0),
+                },
+            })),
+        })
+        .unwrap();
+        s.flip_nodes(&[id], true).unwrap();
+        assert_eq!(s.shown_bounds_of(id).unwrap(), [150.0, 0.0, 200.0, 50.0]);
+        let copy = s.mirror_copies(&[id], true).unwrap()[0];
+        assert_eq!(s.shown_bounds_of(copy).unwrap(), [350.0, 0.0, 200.0, 50.0]);
+    }
+
+    /// Spaced evenly and centred, boxes on whole pixels are left on them.
+    #[test]
+    fn spacing_and_centring_keep_to_whole_pixels() {
+        let mut s = Session::new(600, 100, ColorMode::Rgb);
+        let ids: Vec<NodeId> = [(100.0, 101.0), (213.0, 50.0), (400.0, 75.0)]
+            .iter()
+            .map(|(x, w)| {
+                let id = add_rect(&mut s, "r", *w, 20.0);
+                let transform = Transform::translation(*x, 10.0);
+                s.apply(Command::SetTransform { id, transform }).unwrap();
+                id
+            })
+            .collect();
+        let x = |s: &Session, id: NodeId| s.document().node(id).unwrap().transform.e;
+        s.align_nodes(&ids, "distribute-h").unwrap();
+        assert_eq!([x(&s, ids[0]), x(&s, ids[2])], [100.0, 400.0]);
+        assert!((x(&s, ids[1]) - 275.5).abs() <= 0.5 && x(&s, ids[1]).fract() == 0.0);
+        let steps = s.undo.len();
+        s.align_nodes(&ids, "distribute-h").unwrap();
+        assert_eq!(s.undo.len(), steps, "again, nothing moves");
+        s.align_nodes(&ids[..1], "center-h").unwrap();
+        assert!((x(&s, ids[0]) - 249.5).abs() <= 0.5 && x(&s, ids[0]).fract() == 0.0);
+    }
+
+    /// A box made wider keeps its border and its corners: typed, pulled by a
+    /// side, or stretched by the frame it is pinned in.
+    #[test]
+    fn a_box_given_a_size_keeps_its_border_and_corners() {
+        let mut s = Session::new(800, 200, ColorMode::Rgb);
+        let frame = s.add_artboard("f", 0.0, 0.0, 200.0, 100.0, None).unwrap();
+        let id = add_rect(&mut s, "field", 120.0, 40.0);
+        s.reparent(id, frame, 0).unwrap();
+        let mut kind = s.document().node(id).unwrap().kind.clone();
+        if let NodeKind::Vector { shape, stroke, .. } = &mut kind {
+            *shape = VectorShape::Rect {
+                width: 120.0,
+                height: 40.0,
+                radius: 6.0,
+            };
+            *stroke = serde_json::from_str(
+                r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":2,"align":"Outside"}"#,
+            )
+            .unwrap();
+        }
+        let kind = Box::new(kind);
+        s.apply(Command::SetKind { id, kind }).unwrap();
+        let t = Transform::translation(20.0, 30.0);
+        s.apply(Command::SetTransform { id, transform: t }).unwrap();
+        // 124 over all, its border in: made 364 it is 360 and the border.
+        let k = 364.0 / 124.0;
+        let wide = Transform {
+            a: k,
+            e: 20.0 - 2.0 + 2.0 * k,
+            ..t
+        };
+        let cmd = s.resized(id, wide, true).unwrap();
+        s.apply(cmd).unwrap();
+        let rect = |s: &Session| match &s.document().node(id).unwrap().kind {
+            NodeKind::Vector {
+                shape:
+                    VectorShape::Rect {
+                        width,
+                        height,
+                        radius,
+                    },
+                stroke: Some(line),
+                ..
+            } => [*width, *height, *radius, line.width],
+            k => panic!("{k:?}"),
+        };
+        let close = |a: [f32; 4], b: [f32; 4]| (0..4).all(|i| (a[i] - b[i]).abs() < 1e-2);
+        assert!(close(rect(&s), [360.0, 40.0, 6.0, 2.0]), "{:?}", rect(&s));
+        let at = s.document().node(id).unwrap().transform;
+        assert!((at.e - 20.0).abs() < 1e-2 && at.a == 1.0, "{at:?}");
+        s.undo().unwrap();
+        // And pinned to both sides of its frame.
+        let pinned = chitrakar_doc::Pinning {
+            x: chitrakar_doc::Pin::Stretch,
+            y: chitrakar_doc::Pin::Start,
+        };
+        s.apply(Command::SetPinning { id, pinned }).unwrap();
+        let cmd = s.artboard_resize(frame, 300.0, 100.0, 0.0, 0.0).unwrap();
+        s.apply(serde_json::from_str(&cmd).unwrap()).unwrap();
+        assert!(close(rect(&s), [220.0, 40.0, 6.0, 2.0]), "{:?}", rect(&s));
+        // Made larger the same both ways, it is scaled, border and all.
+        let twice = Transform {
+            a: 2.0,
+            d: 2.0,
+            ..s.document().node(id).unwrap().transform
+        };
+        assert!(s.resized(id, twice, true).is_none());
+    }
+
+    /// So does a star, a box in a group pulled by a side, and one in a group
+    /// pinned to both sides of its frame.
+    #[test]
+    fn a_star_and_a_group_given_a_size_keep_their_borders() {
+        let mut s = Session::new(800, 400, ColorMode::Rgb);
+        let line = || {
+            serde_json::from_str(
+                r#"{"color":{"Srgb":{"r":0,"g":0,"b":0,"a":1}},"width":4,"align":"Outside"}"#,
+            )
+            .unwrap()
+        };
+        let id = add_rect(&mut s, "star", 80.0, 60.0);
+        let mut kind = s.document().node(id).unwrap().kind.clone();
+        if let NodeKind::Vector { shape, stroke, .. } = &mut kind {
+            *shape = VectorShape::Polygon {
+                rx: 40.0,
+                ry: 30.0,
+                points: 5,
+                inner: 0.5,
+                corner: 3.0,
+            };
+            *stroke = line();
+        }
+        let kind = Box::new(kind);
+        s.apply(Command::SetKind { id, kind }).unwrap();
+        let t = Transform::translation(20.0, 30.0);
+        s.apply(Command::SetTransform { id, transform: t }).unwrap();
+        let [x, y, w, h] = s.bounds_of(id).unwrap();
+        let wide = Transform {
+            a: 2.5,
+            e: x - 2.5 * (x - t.e),
+            ..t
+        };
+        s.apply(s.resized(id, wide, true).unwrap()).unwrap();
+        let now = s.bounds_of(id).unwrap();
+        // (Its miters reach as far as its corners' angles say, which the
+        // width changes: the box comes near, and its line not at all wider.)
+        assert!(
+            (now[0] - x).abs() < 4.0 && (now[2] - 2.5 * w).abs() < 8.0 && (now[3] - h).abs() < 4.0,
+            "{now:?} from {:?}",
+            [x, y, w, h]
+        );
+        let at = s.document().node(id).unwrap();
+        assert!(at.transform.a == 1.0 && at.transform.d == 1.0);
+        assert!(
+            matches!(&at.kind, NodeKind::Vector { shape: VectorShape::Polygon { corner, .. }, .. } if *corner == 3.0)
+        );
+
+        // A group, its box's outer edge where the stretch takes it.
+        let frame = s.add_artboard("f", 300.0, 0.0, 200.0, 100.0, None).unwrap();
+        let id = add_rect(&mut s, "field", 120.0, 40.0);
+        let mut kind = s.document().node(id).unwrap().kind.clone();
+        if let NodeKind::Vector { stroke, .. } = &mut kind {
+            *stroke = line();
+        }
+        let kind = Box::new(kind);
+        s.apply(Command::SetKind { id, kind }).unwrap();
+        let put = |s: &mut Session, node: chitrakar_doc::Node| {
+            let (parent, id) = (s.document().root(), s.document().peek_next_id());
+            s.apply(Command::AddNode {
+                parent,
+                index: 0,
+                node: Box::new(node),
+            })
+            .unwrap();
+            id
+        };
+        let ink = AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let spec = chitrakar_doc::TextSpec::new("Name", 12.0, ink);
+        let word = put(&mut s, chitrakar_doc::Node::text("word", spec));
+        let group = s.group_nodes(&[id, word], "g").unwrap();
+        s.reparent(group, frame, 0).unwrap();
+        let pinned = chitrakar_doc::Pinning {
+            x: chitrakar_doc::Pin::Stretch,
+            y: chitrakar_doc::Pin::Start,
+        };
+        s.apply(Command::SetPinning { id: group, pinned }).unwrap();
+        let was = s.bounds_of(group).unwrap();
+        let cmd = s.artboard_resize(frame, 300.0, 100.0, 0.0, 0.0).unwrap();
+        s.apply(serde_json::from_str(&cmd).unwrap()).unwrap();
+        let now = s.bounds_of(group).unwrap();
+        assert!(
+            (now[0] - was[0]).abs() < 1e-2 && (now[2] - was[2] - 100.0).abs() < 1e-2,
+            "{was:?} {now:?}"
+        );
+        let field = s.document().node(id).unwrap();
+        assert!(
+            (field.transform.a - 1.0).abs() < 1e-4,
+            "{:?}",
+            field.transform
+        );
+        assert!(s.document().node(group).unwrap().transform.a == 1.0);
+        s.undo().unwrap();
+        assert_eq!(s.bounds_of(group).unwrap(), was);
+        // One holding a copy is scaled as it was.
+        let copy = put(&mut s, chitrakar_doc::Node::instance("copy", id));
+        s.reparent(copy, group, 0).unwrap();
+        let t = s.document().node(group).unwrap().transform;
+        assert!(s
+            .resized(group, Transform { a: 2.0 * t.a, ..t }, true)
+            .is_none());
+    }
+
     /// A picture too small for the paper it is on is said, by how it stands
     /// there; hidden, or on a page for a screen, it is not.
     #[test]
@@ -50967,6 +52299,7 @@ mod tests {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
             });
         }
         session
@@ -54157,6 +55490,76 @@ mod tests {
         assert_cache_matches_fresh(&mut session);
     }
 
+    /// A CMYK picture's own inks go out in a PDF for the same press, after
+    /// a save, a copy to another document and all: made RGB and separated
+    /// again, a black of black ink alone came out in four.
+    /// Needs a real CMYK press profile (CHITRAKAR_TEST_CMYK_ICC).
+    #[test]
+    fn a_cmyk_picture_keeps_its_inks() {
+        use tiff::encoder::{colortype, TiffEncoder};
+        let Ok(path) = std::env::var("CHITRAKAR_TEST_CMYK_ICC") else {
+            eprintln!("skipped: set CHITRAKAR_TEST_CMYK_ICC to run");
+            return;
+        };
+        let icc = std::fs::read(path).unwrap();
+        let inks: Vec<u8> = vec![
+            0, 0, 0, 255, 0, 0, 0, 128, 10, 20, 30, 40, 255, 0, 0, 0, 3, 200, 7, 90, 1, 2, 3, 4,
+        ];
+        let mut bytes = Vec::new();
+        {
+            let mut out = std::io::Cursor::new(&mut bytes);
+            let mut enc = TiffEncoder::new(&mut out).unwrap();
+            let mut img = enc.new_image::<colortype::CMYK8>(3, 2).unwrap();
+            (img.encoder())
+                .write_tag(tiff::tags::Tag::Unknown(34675), &icc[..])
+                .unwrap();
+            img.write_data(&inks).unwrap();
+        }
+        // The picture in the page's PDF, read back.
+        let written = |s: &Session| -> Vec<u8> {
+            use std::io::Read;
+            let pdf = s.export_pdf().unwrap();
+            let find = |from: usize, what: &[u8]| {
+                from + pdf[from..]
+                    .windows(what.len())
+                    .position(|w| w == what)
+                    .unwrap()
+            };
+            let at = find(0, b"/Subtype /Image /Width 3 /Height 2");
+            let from = find(at, b"stream") + 6;
+            let from = from + pdf[from..].iter().position(|&b| b == b'\n').unwrap() + 1;
+            let mut out = Vec::new();
+            flate2::read::ZlibDecoder::new(&pdf[from..])
+                .read_to_end(&mut out)
+                .unwrap();
+            out
+        };
+        let mut s = Session::new(50, 50, ColorMode::Rgb);
+        let id = s.place_image(&bytes, "ad.tif").unwrap();
+        assert_eq!(s.doc.cmyk_profile_bytes(), Some(&icc[..]), "for its press");
+        assert!(s.import_notes().is_empty(), "{:?}", s.import_notes());
+        assert_eq!(written(&s), inks);
+        let again = Session::load(&s.save().unwrap()).unwrap();
+        assert_eq!(written(&again), inks);
+        s.copy_nodes(&[id]).unwrap();
+        let mut other = Session::new(50, 50, ColorMode::Rgb);
+        other.set_cmyk_profile(icc.clone()).unwrap();
+        other.paste(None).unwrap();
+        assert_eq!(written(&other), inks);
+        // Undone and saved, nothing of it is left in the file.
+        other.undo().unwrap();
+        let bare = Session::load(&other.save().unwrap()).unwrap();
+        assert_eq!(bare.doc.originals().count(), 0);
+        // On a page for no press, it is said.
+        let mut plain = Session::new(50, 50, ColorMode::Rgb);
+        plain.keep_page();
+        plain.place_image(&bytes, "ad.tif").unwrap();
+        assert!(plain.doc.cmyk_profile_bytes().is_none());
+        assert_eq!(plain.import_notes().len(), 1);
+        plain.set_cmyk_profile(icc).unwrap();
+        assert_eq!(written(&plain), inks);
+    }
+
     /// Needs a real CMYK press profile (CHITRAKAR_TEST_CMYK_ICC).
     #[test]
     fn soft_proofing_changes_presented_pixels_only() {
@@ -54622,6 +56025,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         let root = s.document().root();
@@ -56735,6 +58139,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         line.transform = Transform::translation(20.0, 20.0);
@@ -58709,6 +60114,7 @@ mod tests {
                 start_marker: chitrakar_doc::Marker::None,
                 end_marker: chitrakar_doc::Marker::None,
                 miter: None,
+                gradient: None,
             });
         }
         s.apply(Command::AddNode {
@@ -61277,6 +62683,7 @@ mod save_probe {
                 start_marker: Default::default(),
                 end_marker: Default::default(),
                 miter: None,
+                gradient: None,
                 align: None,
             });
         }

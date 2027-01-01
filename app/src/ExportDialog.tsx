@@ -174,6 +174,7 @@ export function ExportDialog({
   hasRegion,
   selectionBounds,
   pickedIds,
+  pickedName,
   pickedWorksUnder,
   hasIcc,
   keptRegions,
@@ -197,6 +198,8 @@ export function ExportDialog({
   /** The picked layers, whose photograph's camera an export of what is
    * picked carries (not the bottom photograph on the page). */
   pickedIds: () => number[];
+  /** The name of the one layer picked, for its file's. */
+  pickedName: string | null;
   /** Whether all that is picked only changes what is under it. */
   pickedWorksUnder: () => boolean;
   /** Whether a press profile is loaded — the only way a TIFF can go. */
@@ -224,7 +227,7 @@ export function ExportDialog({
   const format = prefs.exportFormat;
   const spec = FORMATS[format];
   const asked: ExportArea =
-    spec.area || (spec.picked && prefs.exportArea === "selection") || (format === "pdf" && prefs.exportArea === "frames")
+    spec.area || (spec.picked && (prefs.exportArea === "selection" || prefs.exportArea === "frames"))
       ? prefs.exportArea
       : "page";
   // Regions only where there are some, and only in a format that can
@@ -496,6 +499,7 @@ export function ExportDialog({
       if (slice !== null && area === "frames") {
         const [x0, y0, x1, y1] = frames[slice].box;
         const [w, h] = [x1 - x0, y1 - y0];
+        if (format === "svg") return session.export_svg_of(x0, y0, w, h);
         return format === "webp"
           ? session.export_webp_at(scale, x0, y0, w, h)
           : format === "jpeg"
@@ -844,7 +848,7 @@ export function ExportDialog({
   // than for the scale that came to, which is a fraction nobody chose.
   // Shown as it will be written: a region's slash or colon made safe.
   const nameAt = (s: number, slice: string | null = null, at: number | null = null) =>
-    fileSafe(`${fileName()}${slice !== null ? `-${slice}` : area === "selection" ? "-selection" : area === "frames" ? "-pages" : ""}${
+    fileSafe(`${fileName()}${slice !== null ? `-${slice}` : area === "selection" ? (pickedOnly && pickedName ? `-${pickedName}` : "-selection") : area === "frames" ? "-pages" : ""}${
       longEdge > 0 && !set ? `-${edgeOf(at)}` : s !== 1 || set ? `@${s}x` : ""
     }.${spec.ext}`);
   const more = slices.length > 1 ? `, and ${slices.length - 1} more` : "";
@@ -1172,7 +1176,7 @@ export function ExportDialog({
           >
             <option value="page">Whole page</option>
             <option value="selection">What is picked</option>
-            {(spec.area || format === "pdf") && frames.length > 0 && (
+            {(spec.area || spec.picked) && frames.length > 0 && (
               <option value="frames">
                 {format === "pdf" ? `Every frame, a page each (${frames.length})` : `Each frame (${frames.length})`}
               </option>

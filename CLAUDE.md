@@ -52,6 +52,9 @@ ICC profile (`core/codecs`).
   every renderer and exporter starts from `Document::runs_as_groups`. A
   picture's pixels are read through `Document::drawn`, which may answer with
   a copy at half its size where there was no room to open it whole.
+- A line may be painted with a gradient (`Stroke::gradient`, read through
+  `Stroke::ramp` and `Stroke::alphas`): the GPU hands such a shape back, and
+  SVG and PDF write the region it covers (`strokes::ramped`) with it.
 - A curve becomes points as finely as it is seen: whoever flattens a shape to
   draw it holds a `SeenAt` for the transform it is drawn with (core/render).
 - Old `.chitra` files must keep loading: new node kinds/fields are additive
@@ -490,7 +493,9 @@ range), which clipped highlights are rebuilt into once
 (`rebuild_highlights`, judged by the ignored `highlights_against_truth`). Placed, the raw file is kept in the document
 (`Document::originals`, `originals/` in the zip) and the settings on
 the picture (`RasterRef::develop`), so Develop again is a `SetKind`
-with one undo (smoke 9cn). HEIC/AVIF are the browser's to decode, and
+with one undo (smoke 9cn). A CMYK TIFF or JPEG keeps the inks it came
+with among the originals too (`Resource::inks`, `core/codecs/src/inks.rs`),
+and a PDF for the press they were separated for writes those. HEIC/AVIF are the browser's to decode, and
 a HEIC that will not decode says how to get a JPEG. hayro ships Foxit's
 BSD standard fonts and rawler is LGPL-2.1, which a GPL-3.0 project
 can carry. Smoke 9cm builds each file byte by byte. Going the other
