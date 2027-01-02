@@ -33032,6 +33032,16 @@ assert(
   await page.keyboard.up("Control");
   for (let i = 0; i < 20 && (await rows.count()) < 3; i++) await page.waitForTimeout(200);
   assert((await rows.count()) === 3, `copied and pasted after Enter (${await rows.count()})`);
+  // And what was copied before it, pasted with the caret still in the box.
+  await X.fill("140");
+  await X.press("Enter");
+  await page.waitForTimeout(200);
+  assert((await page.evaluate(() => document.activeElement?.getAttribute("aria-label"))) === "X position", "the box is kept after Enter");
+  await page.keyboard.press("Control+v");
+  await page.waitForTimeout(700);
+  assert((await rows.count()) === 4, `pasted once straight after Enter (${await rows.count()})`);
+  await page.keyboard.press("Control+z");
+  await page.waitForTimeout(200);
 
   // Work on a picture lying over a frame is one layer, however many strokes.
   await newDocument(600, 400, "rgb");

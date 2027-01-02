@@ -2556,12 +2556,17 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   const entered = e.currentTarget.dataset.entered !== undefined;
   if (!/^(Control|Meta|Shift|Alt|AltGraph)$/.test(e.key)) delete e.currentTarget.dataset.entered;
   // (Copy, cut, paste, all, undo and Delete too: after the number is given,
-  // they are meant for the layers. A paste goes on by itself, to the page.)
+  // they are meant for the layers. A paste goes on by itself, to the page,
+  // and the key with it: the page's own clipboard is pasted by the key, and
+  // what was copied before the number was not pasted after it.)
   // (An undo goes on by itself as well, and leaves the caret here: let go of,
   // the Backspace after it took the layer.)
   const chord = ((e.ctrlKey || e.metaKey) && !e.nativeEvent.getModifierState?.("AltGraph") && e.key.length === 1 && !/^[zy]$/i.test(e.key)) || e.key === "Delete";
   if (entered && chord && !e.altKey && /^v$/i.test(e.key)) {
+    e.stopPropagation();
     e.currentTarget.blur();
+    const { key, code, ctrlKey, metaKey, shiftKey } = e;
+    document.body.dispatchEvent(new KeyboardEvent("keydown", { key, code, ctrlKey, metaKey, shiftKey, bubbles: true, cancelable: true }));
     return;
   }
   const letter = !e.ctrlKey && !e.metaKey && !e.altKey && /^[a-z]$/i.test(e.key);
