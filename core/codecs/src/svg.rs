@@ -137,6 +137,9 @@ fn carried_faces(doc: &Document) -> String {
         // text, so once a face is enough: asked once a run, 1,600 styled
         // runs on 40,000 letters shaped them all 1,600 times (23 s).
         let mut asked: std::collections::HashSet<(usize, String)> = Default::default();
+        // (And the hyphen, where a word of it is broken by one.)
+        let hyphen = spec.width > 0.0 && (!spec.hyphens.is_empty() || spec.text.contains('\u{AD}'));
+        let words = format!("{}{}", spec.text, if hyphen { "-" } else { "" });
         let by_stretch = chitrakar_render::text::glyphs_by_stretch(spec);
         for run in chitrakar_render::text::placed(spec).runs {
             let style = (run.family.clone(), run.bold, run.italic);
@@ -146,7 +149,7 @@ fn carried_faces(doc: &Document) -> String {
                         .entry((run.family.clone(), false, false, name.clone()))
                         .or_insert_with(|| (bytes, Default::default(), None));
                     entry.2 = None;
-                    let all = chitrakar_render::text::glyphs_a_reader_may_ask(bytes, &spec.text);
+                    let all = chitrakar_render::text::glyphs_a_reader_may_ask(bytes, &words);
                     entry.1.extend(all);
                 }
                 continue;
@@ -167,12 +170,12 @@ fn carried_faces(doc: &Document) -> String {
                     .1
                     .extend(chitrakar_render::text::glyphs_a_reader_may_ask(
                         run.face.bytes,
-                        &spec.text,
+                        &words,
                     ));
                 // As long as all of it is set letter by letter, a small face
                 // will do; what is not here at all is another face's.
                 let plainly = entry.2.as_mut().is_some_and(|plain| {
-                    chitrakar_render::text::set_plainly(run.face.bytes, &spec.text, plain)
+                    chitrakar_render::text::set_plainly(run.face.bytes, &words, plain)
                 });
                 if !plainly {
                     entry.2 = None;
@@ -1860,9 +1863,16 @@ fn write_node(
                                 ),
                                 _ => ("", ""),
                             };
+                            // A hyphen the line ends with and the text has
+                            // not (a soft one in it is not drawn here).
+                            let (piece, hyphen) = if set.hyphen && n == last {
+                                (piece.trim_end_matches('\u{AD}'), "-")
+                            } else {
+                                (*piece, "")
+                            };
                             let _ = write!(
                                 out,
-                                "<tspan{at}{gap}{}>{open}{}{close}</tspan>",
+                                "<tspan{at}{gap}{}>{open}{}{hyphen}{close}</tspan>",
                                 run_attrs(doc, spec, *run),
                                 escape_xml(&tabs_apart(piece, set))
                             );

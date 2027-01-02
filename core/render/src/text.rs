@@ -234,7 +234,8 @@ pub fn wrap_room(spec: &TextSpec) -> Option<(f32, f32, f32)> {
     let (mut least, mut most) = (0.0f32, f32::MAX);
     let mut widest = 0.0f32;
     for (k, (line, at)) in lines.iter().enumerate() {
-        let w = line_width(line, *at, spec, 1.0);
+        let w = line_width(line, *at, spec, 1.0)
+            + hyphen_set(spec, line, *at, 1.0).map_or(0.0, |(_, wide)| wide);
         widest = widest.max(w);
         if w <= spec.width {
             least = least.max(w);
@@ -3422,6 +3423,47 @@ fn ends_paragraph(spec: &TextSpec, line: &str, at: usize) -> bool {
     end >= spec.text.len() || spec.text.as_bytes()[end] == b'\n'
 }
 
+/// Whether a line ends inside a word, and so with a hyphen: at a soft hyphen
+/// in it, or where the block's language breaks it (`TextSpec::hyphens`).
+fn hyphened(spec: &TextSpec, line: &str, at: usize) -> bool {
+    let end = at + line.len();
+    let (Some(last), Some(next)) = (
+        line.chars().next_back(),
+        spec.text.get(end..).and_then(|t| t.chars().next()),
+    ) else {
+        return false;
+    };
+    if spec.width <= 0.0 || !next.is_alphanumeric() {
+        return false;
+    }
+    if last == '\u{AD}' {
+        return !reads_leftward(next);
+    }
+    crate::hyphens::known(&spec.hyphens)
+        && (last.is_alphabetic() || joins_the_last(last))
+        && next.is_alphabetic()
+        && !ideographic(last)
+        && !ideographic(next)
+}
+
+/// The hyphen a line ends with where a word of it goes on in the next, set as
+/// the letter before it is, and how much wider it makes the line.
+fn hyphen_set(spec: &TextSpec, line: &str, at: usize, scale: f32) -> Option<(Vec<Shaped>, f32)> {
+    if !hyphened(spec, line, at) {
+        return None;
+    }
+    let (last, _) = line.char_indices().rfind(|(_, c)| *c != '\u{AD}')?;
+    Some(hyphen_after(spec, at + last, scale))
+}
+
+/// A hyphen set as the letter at `at` is, and what it adds to a line there:
+/// itself and the tracking before it.
+fn hyphen_after(spec: &TextSpec, at: usize, scale: f32) -> (Vec<Shaped>, f32) {
+    let (glyphs, wide) = shape_line_in("-", at, spec, scale, Some(ParagraphWay::of("-")));
+    let run = pieces_in(spec, at, 1).first().and_then(|p| p.2);
+    (glyphs, wide + track_of(spec, run, scale))
+}
+
 /// One line of a laid-out block, shaped and placed: its glyphs, where it
 /// starts, and how wide it is set — which, justified, is wider than it
 /// shaped to by the gap after each space. Everything that draws a line
@@ -3429,7 +3471,16 @@ fn ends_paragraph(spec: &TextSpec, line: &str, at: usize) -> bool {
 /// under them and what an exporter places are the same line.
 fn set_line(spec: &TextSpec, l: &Layout, line_no: usize, scale: f32) -> (Vec<Shaped>, f32, f32) {
     let (line, at) = &l.lines[line_no];
-    let (mut glyphs, _) = shape_line(line, *at, spec, scale);
+    let (mut glyphs, own) = shape_line(line, *at, spec, scale);
+    if let Some((hyphen, wide)) = hyphen_set(spec, line, *at, scale) {
+        let set: f32 = hyphen.iter().map(|g| g.advance).sum();
+        glyphs.extend(hyphen.into_iter().map(|g| Shaped {
+            x: g.x + own + wide - set,
+            // Past the line's last letter: it stands for none of them.
+            cluster: line.len(),
+            ..g
+        }));
+    }
     let start = line_start(spec, l, line_no);
     let gap = word_gap(spec, l, line_no);
     let mut width = l.widths[line_no];
@@ -4382,7 +4433,20 @@ pub fn placed(spec: &TextSpec) -> PlacedText {
                 .iter()
                 .map(|g| if g.marker { marked.next() } else { body.next() }.unwrap_or_default())
                 .collect();
+            // (A hyphen put in where a word is broken is a soft one to who
+            // copies the words out, or the word comes out in two.)
+            let put_in = |g: &Shaped| {
+                !g.marker
+                    && g.cluster == line.len()
+                    && !line.is_empty()
+                    && !line.ends_with('\u{AD}')
+            };
             for (g, text) in shaped.iter().zip(texts) {
+                let text = if put_in(g) {
+                    "\u{AD}".to_string()
+                } else {
+                    text
+                };
                 push(
                     g.run,
                     g.made,
@@ -4757,6 +4821,9 @@ pub struct SetLine {
     /// stretches are ordered (`in_reading_order_in`), and what a reader of
     /// an exported line has to be told to order them the same.
     pub rtl: bool,
+    /// Whether the line ends with a hyphen that is not in its text: a word
+    /// of it goes on in the next.
+    pub hyphen: bool,
 }
 
 /// A list item's marker as an exporter writes it: what it says, the x it
@@ -4952,6 +5019,7 @@ pub fn set(spec: &TextSpec) -> SetBlock {
                     run: m.glyphs.first().and_then(|g| g.run),
                 }),
                 rtl: paragraph_reads_leftward(spec, l.lines[k].1, &l.lines[k].0),
+                hyphen: hyphened(spec, &l.lines[k].0, l.lines[k].1),
             })
             .collect(),
         width: l.width,
@@ -5056,7 +5124,10 @@ fn laid_out(spec: &TextSpec, scale: f32) -> Layout {
     let lines = lines_of(spec, scale);
     let widths: Vec<f32> = lines
         .iter()
-        .map(|(l, at)| line_width(l, *at, spec, scale))
+        .map(|(l, at)| {
+            let w = line_width(l, *at, spec, scale);
+            w + hyphen_set(spec, l, *at, scale).map_or(0.0, |(_, wide)| wide)
+        })
         .collect();
     let lists = spec.paragraph_lists();
     let indents: Vec<f32> = lines
@@ -5197,6 +5268,9 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
         let mut first = true;
         let mut pos = 0usize; // where the current word begins
         let way = Some(ParagraphWay::of(paragraph));
+        // How many lines one after another have ended in a hyphen: no more
+        // than three do, as no typesetter leaves a ladder of them.
+        let mut ladder = 0;
         for word in paragraph.split(' ') {
             let w = shape_line_in(word, para_at + pos, spec, scale, way).1;
             // A space is measured where it stands, since the styling
@@ -5230,7 +5304,31 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             // Where a line may end inside this word: between letters,
             // beside a Chinese, Japanese or Korean character, as a browser
             // breaks them, and not where their punctuation forbids it.
-            let cut_at = |i: usize| may_end_between(&paragraph[..i], &paragraph[i..]);
+            // Or where its language breaks it.
+            let broken = std::cell::OnceCell::new();
+            let breaks_at = |i: usize| {
+                i > pos
+                    && !spec.hyphens.is_empty()
+                    && broken
+                        .get_or_init(|| crate::hyphens::places(word, &spec.hyphens))
+                        .contains(&(i - pos))
+            };
+            let may_ladder = std::cell::Cell::new(ladder < 3);
+            let cut_at = |i: usize| {
+                may_end_between(&paragraph[..i], &paragraph[i..])
+                    || (may_ladder.get() && breaks_at(i))
+            };
+            // What a hyphen takes, where one is shown at that place.
+            let hyphen = |i: usize| {
+                let Some((last, c)) = paragraph[..i].char_indices().next_back() else {
+                    return 0.0;
+                };
+                if c == '\u{AD}' || breaks_at(i) {
+                    hyphen_after(spec, para_at + last, scale).1
+                } else {
+                    0.0
+                }
+            };
             // How much of the word from `from` goes in `room`: all of it,
             // or up to the furthest place it may end that fits, read off
             // a stretch of the word about twice as long as fits rather
@@ -5278,7 +5376,8 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                     // A space it may end at hangs past the edge, as the
                     // plain one does: counted, a line that just fit up to
                     // its tab was cut a word short.
-                    if width(from, hung(paragraph, cuts[mid - 1]).max(from)) <= room {
+                    let cut = cuts[mid - 1];
+                    if width(from, hung(paragraph, cut).max(from)) + hyphen(cut) <= room {
                         lo = mid;
                     } else {
                         hi = mid - 1;
@@ -5318,9 +5417,11 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
                             paragraph[start..hung(paragraph, c)].to_string(),
                             para_at + start,
                         ));
+                        ladder = if breaks_at(c) { ladder + 1 } else { 0 };
                         start = c;
                     }
                     _ => {
+                        ladder = 0;
                         // Without the spaces it ended on: they hang.
                         let line = paragraph[start..pos - 1].trim_end_matches(' ');
                         out.push((line.to_string(), para_at + start));
@@ -5335,6 +5436,7 @@ fn lines_of(spec: &TextSpec, scale: f32) -> Vec<(String, usize)> {
             // line however narrow it was. A long Latin word still runs
             // past the edge, as it does in a browser.
             if start >= pos && used > limit {
+                may_ladder.set(true);
                 loop {
                     match fill(start, limit) {
                         Fill::All | Fill::Nowhere => break,
@@ -7317,6 +7419,82 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// A word too long for what is left of its line is broken by its
+    /// language, with a hyphen that is measured, drawn and placed, and is
+    /// none of the text.
+    #[test]
+    fn words_are_broken_with_a_hyphen() {
+        let black = || AuthoredColor::Srgb {
+            r: 0.0,
+            g: 0.0,
+            b: 0.0,
+            a: 1.0,
+        };
+        let mut s = TextSpec::new(
+            "An extraordinary representation of international communication, \
+             nevertheless characteristically incomprehensible to photographers.",
+            20.0,
+            black(),
+        );
+        s.width = 180.0;
+        let whole = set(&s);
+        assert!(whole.lines.iter().all(|l| !l.hyphen));
+        for align in [
+            chitrakar_doc::TextAlign::Left,
+            chitrakar_doc::TextAlign::Right,
+            chitrakar_doc::TextAlign::Justify,
+        ] {
+            s.align = align;
+            s.hyphens = "en".into();
+            let block = set(&s);
+            let broken = block.lines.iter().filter(|l| l.hyphen).count();
+            assert!(broken >= 2, "{align:?}: {broken}");
+            assert!(block.lines.len() <= whole.lines.len());
+            let told: String = placed(&s)
+                .runs
+                .iter()
+                .flat_map(|r| r.glyphs.iter().map(|g| g.text.clone()))
+                .collect();
+            assert_eq!(told.matches('\u{AD}').count(), broken);
+            let letters = |t: &str| t.replace([' ', '\u{AD}'], "");
+            assert_eq!(letters(&told), letters(&s.text));
+            let l = layout(&s, 1.0);
+            for (k, line) in block.lines.iter().enumerate() {
+                let spaces = spread_spaces(&line.text) as f32;
+                let (glyphs, start, _) = set_line(&s, &l, k, 1.0);
+                let last = glyphs.last().unwrap();
+                let end = start + last.x + last.advance;
+                let wide = line.x + line.width + line.gap * spaces;
+                assert!((end - wide).abs() < 0.01, "{k}: {end} {wide}");
+                assert!(wide <= 180.01, "{k}: {wide}");
+                if line.hyphen && align == chitrakar_doc::TextAlign::Justify && spaces > 0.0 {
+                    assert!((wide - 180.0).abs() < 0.01, "{k}: {wide}");
+                }
+            }
+            // The caret past a broken line's last letter is before its hyphen.
+            let carets = caret_lines(&s);
+            assert!(carets.iter().all(|v| v.is_finite()));
+        }
+        // No more than three lines running.
+        s.text = "incomprehensibilities ".repeat(40);
+        s.width = 130.0;
+        s.hyphens = "en".into();
+        assert!(set(&s).lines.len() > 20);
+        s.text = "photographers representation international ".repeat(20);
+        s.width = 210.0;
+        let mut ladder = 0;
+        for line in set(&s).lines {
+            ladder = if line.hyphen { ladder + 1 } else { 0 };
+            assert!(ladder <= 3);
+        }
+        // And a soft hyphen shows one where the line ends at it, in any.
+        let mut soft = TextSpec::new("pre extra\u{AD}ordinary", 20.0, black());
+        soft.width = 110.0;
+        let block = set(&soft);
+        assert_eq!(block.lines.len(), 2, "{}", block.lines[0].text);
+        assert!(block.lines[0].hyphen && !block.lines[1].hyphen);
     }
 
     /// A line may end after spaces other than the plain one, after a soft

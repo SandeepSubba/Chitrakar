@@ -313,6 +313,8 @@ export type Filter =
   | { SurfaceBlur: { radius: number; threshold: number } };
 
 export type MaskKind =
+  /** Brushed by hand: what a brush went over shows (or, inverted, hides). */
+  | { Painted: { strokes: unknown[] } }
   | { Vector: { shape: VectorShape; transform: Transform } }
   /** All of it at `from`, none at `to`: along the line between them, or
    * out to the upright ellipse whose radii are how far `to` is from
@@ -449,6 +451,9 @@ export interface TextSpec {
   /** Each paragraph an item of a list, marked in the margin. Absent in
    * what older code built, which is no list. */
   list?: TextList;
+  /** The language words are broken in at a line's end, by its two letters
+   * ("en"); absent or empty, words are left whole. */
+  hyphens?: string;
   /** Wrap width in document pixels; zero fits the text instead. */
   width: number;
   /** The face's registered name; empty is the bundled DejaVu Sans. */
@@ -555,6 +560,7 @@ export interface TextLook {
   letter_spacing: number;
   paragraph_spacing: number;
   list: TextList;
+  hyphens?: string;
 }
 export interface KeptStyle {
   name: string;

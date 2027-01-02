@@ -20,7 +20,7 @@ export const COMMANDS = [
   { id: "save", label: "Save", group: "File", chord: "mod+s", typing: true },
   // Only in the desktop shell, where a document has somewhere to be.
   { id: "save-as", label: "Save as…", group: "File", chord: "mod+shift+s", typing: true },
-  { id: "export", label: "Quick export as PNG", group: "File", chord: "mod+e", typing: true },
+  { id: "export", label: "Quick export as PNG", group: "File", chord: "mod+alt+shift+s", typing: true },
   { id: "export-window", label: "Export…", group: "File", chord: "mod+shift+e", typing: true },
   { id: "print", label: "Print…", group: "File", chord: "mod+p", typing: true },
   { id: "preferences", label: "Preferences", group: "File", chord: "mod+,", typing: true },
@@ -45,6 +45,8 @@ export const COMMANDS = [
   { id: "pick-inverse", label: "Inverse", group: "Select", chord: "mod+shift+i", typing: true },
   { id: "group", label: "Group", group: "Layer", chord: "mod+g" },
   { id: "ungroup", label: "Ungroup", group: "Layer", chord: "mod+shift+g" },
+  // Ctrl+E, as Photoshop and Affinity have it; it was the quick export.
+  { id: "merge-down", label: "Merge down", group: "Layer", chord: "mod+e" },
   { id: "clip", label: "Clip to layer below", group: "Layer", chord: "mod+alt+g" },
   { id: "to-front", label: "Bring to front", group: "Layer", chord: "mod+shift+]" },
   { id: "to-back", label: "Send to back", group: "Layer", chord: "mod+shift+[" },
@@ -90,6 +92,8 @@ export const ROW_CHORDS: Readonly<MenuKeys> = {
   "Adjustment-hue-saturation": "mod+u",
   "Adjustment-colour-balance": "mod+b",
   "Adjustment-invert": "mod+i",
+  "Adjustment-black-and-white": "mod+shift+u",
+  "scale-page": "mod+alt+i",
   // Photoshop's own.
   "select-and-mask": "mod+alt+r",
   guides: "mod+;",

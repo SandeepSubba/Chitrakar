@@ -69,6 +69,9 @@ export function shutAway(el: Element): boolean {
 function firstStop(win: Element): HTMLElement | null {
   const all = focusables(win);
   return (
+    // One that says it goes ahead of a field: the tab of the page a window
+    // was opened on.
+    all.find((el) => el.dataset.firstStop === "ahead") ??
     all.find(
       (el) =>
         el instanceof HTMLSelectElement ||

@@ -69,75 +69,120 @@ export const RAIL: readonly (readonly Tool[])[] = [
   ["Hand", "Zoom"],
 ];
 
+/** Whose letters the tools answer to: Photoshop's, which Affinity Photo's
+ * are as well, or the ones this editor shipped with first. */
+export const KEY_SETS = ["photoshop", "first"] as const;
+export type KeySet = (typeof KEY_SETS)[number];
+export const KEY_SET_NAMES: Record<KeySet, string> = {
+  photoshop: "Photoshop and Affinity",
+  first: "Chitrakar's first",
+};
+
 /** Tools that share a key: with shift, the key walks the family from
- * whichever of them is in hand — shift+M the region tools, shift+G the
+ * whichever of them is in hand — shift+M the marquees, shift+G the
  * gradient and the bucket — Photoshop's convention, which keeps the
  * plain key meaning one tool, always. */
-export const KEY_FAMILIES: readonly (readonly Tool[])[] = [
-  SELECT_TOOLS,
-  // The two that work on a path's outline: shift+A from the anchors to
-  // the knife.
-  ["Node", "Knife"],
-  ["Paint", "Eraser"],
-  ["Clone", "Heal"],
-  ["Gradient", "Fill"],
-];
+const FAMILIES: Record<KeySet, readonly (readonly Tool[])[]> = {
+  photoshop: [
+    ["Select", "Select ellipse"],
+    SHAPE_TOOLS,
+    ["Node", "Knife"],
+    ["Paint", "Brush"],
+    ["Gradient", "Fill"],
+  ],
+  first: [
+    SELECT_TOOLS,
+    // The two that work on a path's outline: shift+A from the anchors to
+    // the knife.
+    ["Node", "Knife"],
+    ["Paint", "Eraser"],
+    ["Clone", "Heal"],
+    ["Gradient", "Fill"],
+  ],
+};
 
 /** The one tool that cannot be put away: with nothing to move things by,
  * there is no editor. */
 export const ALWAYS_SHOWN: Tool = "Move";
 
-/** One letter per tool, the convention every editor shares. `v` for Move
- * because that is where the muscle memory is. These are the *defaults*:
+/** One letter per tool, where each set has it. These are the *defaults*:
  * a person's own rebindings sit over them in `prefs.toolKeys`, and
  * `boundKeys` is what everything reads at run time. */
-export const TOOL_KEYS: Record<string, Tool> = {
-  v: "Move",
-  // `m` for the marquee, which is where that muscle memory is; Move
-  // keeps `v`, which is where its own is.
-  m: "Select",
-  f: "Frame",
-  r: "Rect",
-  e: "Ellipse",
-  l: "Line",
-  y: "Polygon",
-  k: "Star",
-  u: "Shape",
-  p: "Pen",
-  a: "Node",
-  b: "Brush",
-  n: "Paint",
-  s: "Clone",
-  g: "Gradient",
-  t: "Text",
-  c: "Crop",
-  i: "Eyedropper",
-  h: "Hand",
-  z: "Zoom",
+const SET_KEYS: Record<KeySet, Record<string, Tool>> = {
+  photoshop: {
+    v: "Move",
+    m: "Select",
+    l: "Lasso",
+    w: "Wand",
+    k: "Frame",
+    u: "Rect",
+    p: "Pen",
+    a: "Node",
+    b: "Paint",
+    e: "Eraser",
+    s: "Clone",
+    j: "Heal",
+    g: "Gradient",
+    t: "Text",
+    c: "Crop",
+    i: "Eyedropper",
+    h: "Hand",
+    z: "Zoom",
+  },
+  first: {
+    v: "Move",
+    m: "Select",
+    f: "Frame",
+    r: "Rect",
+    e: "Ellipse",
+    l: "Line",
+    y: "Polygon",
+    k: "Star",
+    u: "Shape",
+    p: "Pen",
+    a: "Node",
+    b: "Brush",
+    n: "Paint",
+    s: "Clone",
+    g: "Gradient",
+    t: "Text",
+    c: "Crop",
+    i: "Eyedropper",
+    h: "Hand",
+    z: "Zoom",
+  },
+};
+/** Letters Photoshop has nothing of ours on, which go on picking what they
+ * always have here. Nobody's first key, so anything asked for takes them. */
+const SET_ALSO: Record<KeySet, Record<string, Tool>> = {
+  photoshop: { r: "Rect", f: "Frame", n: "Paint", y: "Polygon" },
+  first: {},
 };
 
-/** The tools that hold a key of their own. A family's key is held by
- * its first member and the rest are a shift away, so only the first can
- * be rebound — and rebinding it moves the whole family. */
-export const KEYED_TOOLS: ReadonlySet<Tool> = new Set(Object.values(TOOL_KEYS));
+/** A tool's own key in a set, or none. */
+export const ownKey = (set: KeySet, tool: Tool): string | undefined =>
+  Object.entries(SET_KEYS[set]).find(([, t]) => t === tool)?.[0];
 
 /** A person's rebindings: the key each named tool answers to instead of
- * its default. Only tools in `KEYED_TOOLS`, one character each. */
+ * its default. Any tool, one character each. */
 export type ToolKeys = Partial<Record<Tool, string>>;
 
 /** The keys as they stand with the rebindings over the defaults: which
- * tool each key picks, and what each tool's key is called (a family
- * member's is its family's; a tool whose default key a rebinding took
- * has none, and says so with an empty hint). A rebinding always wins
- * the key it asks for. */
-export function boundKeys(rebound: ToolKeys): {
+ * tool each key picks, what each tool's own key is called ("" for one that
+ * has none, or whose default another took), and what each says it is reached
+ * by: its own, or its family's and then shift. A rebinding always wins the
+ * key it asks for. */
+export interface BoundKeys {
   byKey: Record<string, Tool>;
+  own: Record<Tool, string>;
   hint: Record<Tool, string>;
-} {
+  families: readonly (readonly Tool[])[];
+}
+export function boundKeys(rebound: ToolKeys, set: KeySet): BoundKeys {
   const held = new Map<Tool, string>();
-  for (const [k, t] of Object.entries(TOOL_KEYS)) held.set(t, k);
+  for (const [k, t] of Object.entries(SET_KEYS[set])) held.set(t, k);
   for (const [t, k] of Object.entries(rebound)) {
-    if (isTool(t) && KEYED_TOOLS.has(t) && k) held.set(t, k.toLowerCase());
+    if (isTool(t) && k) held.set(t, k.toLowerCase());
   }
   // Defaults first and rebindings after, so a rebinding takes its key
   // from whoever held it.
@@ -145,52 +190,30 @@ export function boundKeys(rebound: ToolKeys): {
     (a, b) => Number(a in rebound) - Number(b in rebound),
   );
   const byKey: Record<string, Tool> = {};
-  const hint: Partial<Record<Tool, string>> = {};
+  const own = Object.fromEntries(TOOLS.map((t) => [t, ""])) as Record<Tool, string>;
   for (const t of order) {
     const k = held.get(t)!;
     const loser = byKey[k];
-    if (loser) hint[loser] = "";
+    if (loser) own[loser] = "";
     byKey[k] = t;
-    hint[t] = k.toUpperCase();
+    own[t] = k.toUpperCase();
   }
+  for (const [k, t] of Object.entries(SET_ALSO[set])) byKey[k] ??= t;
+  const families = FAMILIES[set];
+  const hint = { ...own };
   for (const t of TOOLS) {
-    if (t in hint) continue;
-    const family = KEY_FAMILIES.find((f) => f.includes(t));
-    hint[t] = family ? (hint[family[0]] ?? "") : "";
+    if (hint[t]) continue;
+    const k = own[families.find((f) => f.includes(t))?.[0] ?? t];
+    hint[t] = k ? shifted(families, t, k) : "";
   }
-  return { byKey, hint: hint as Record<Tool, string> };
+  return { byKey, own, hint, families };
 }
-
-/** What each tool's key is called with nothing rebound. */
-export const TOOL_HINT: Record<Tool, string> = {
-  Move: "V",
-  Select: "M",
-  "Select ellipse": "M",
-  Lasso: "M",
-  Wand: "M",
-  Frame: "F",
-  Rect: "R",
-  Ellipse: "E",
-  Line: "L",
-  Polygon: "Y",
-  Star: "K",
-  Shape: "U",
-  Pen: "P",
-  Node: "A",
-  Knife: "A",
-  Brush: "B",
-  Paint: "N",
-  Eraser: "N",
-  Clone: "S",
-  Heal: "S",
-  Gradient: "G",
-  Fill: "G",
-  Text: "T",
-  Crop: "C",
-  Eyedropper: "I",
-  Hand: "H",
-  Zoom: "Z",
-};
+/** A tool that shares its key is reached by the key and then Shift+the key
+ * along its family, as many times as it is along it. */
+function shifted(families: readonly (readonly Tool[])[], t: Tool, k: string): string {
+  const at = families.find((f) => f.includes(t))?.indexOf(t) ?? 1;
+  return `${k}, then Shift+${k}${at > 1 ? ` ×${at}` : ""}`;
+}
 
 export const TOOL_ICONS: Record<Tool, IconName> = {
   Move: "move",

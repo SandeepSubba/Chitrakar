@@ -13,6 +13,9 @@ ab_glyph = "0.2"
 rustybuzz = "0.20"
 unicode-bidi = "0.3"
 unicode-script = "0.5"
+# Hungarian, Norwegian and Afrikaans are left out: their patterns alone are
+# half as large again as all the rest together, in every visit's download.
+hypher = { version = "0.1", default-features = false, features = ["alloc", "albanian", "belarusian", "bulgarian", "catalan", "croatian", "czech", "danish", "dutch", "english", "estonian", "finnish", "french", "galician", "georgian", "german", "greek", "icelandic", "italian", "kurmanji", "latin", "lithuanian", "mongolian", "polish", "portuguese", "russian", "serbian", "slovak", "slovenian", "spanish", "swedish", "turkish", "turkmen", "ukrainian"] }
 
 # The shared fixture is a test dependency here for the same reason it is
 # one for the GPU backend: a claim about the renderer is worth most when

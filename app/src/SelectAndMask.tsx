@@ -99,7 +99,6 @@ export function SelectAndMask({
   const [width_, setBrushWidth] = useState(Math.max(8, info.hair * 3));
   const [busy, setBusy] = useState(false);
   const [trouble, setTrouble] = useState("");
-  const [strokes, setStrokes] = useState<[number, number]>([0, 0]);
   const [turn, setTurn] = useState(0);
   const canvasRef = useRef<HTMLCanvasElement | null>(null);
   const ringRef = useRef<HTMLDivElement | null>(null);
@@ -182,17 +181,49 @@ export function SelectAndMask({
   const fingers = useRef(new Map<number, [number, number]>());
   const held = useRef<{ id: number; does: "brush" | "pan"; x: number; y: number } | null>(null);
   const counted = useCallback(() => {
-    const [done, undone] = session.matte_strokes();
-    setStrokes([done, undone]);
     setTurn((n) => n + 1);
-  }, [session]);
+  }, []);
+  // What Ctrl+Z goes back through, in the order it was done: the strokes,
+  // and between them the numbers as they were before each change (one drag
+  // of a slider, or one number typed, is one change).
+  type Set = { edge: Edge; clean: boolean; amount: number };
+  const past = useRef<("stroke" | Set)[]>([]);
+  const ahead = useRef<("stroke" | Set)[]>([]);
+  const was = useRef<Set>({ edge, clean, amount });
+  const changedAt = useRef(0);
+  const [, setSteps] = useState(0);
+  useEffect(() => {
+    const before = was.current;
+    was.current = { edge, clean, amount };
+    if (before.edge === edge && before.clean === clean && before.amount === amount) return;
+    const now = performance.now();
+    if (now - changedAt.current > 700 || typeof past.current.at(-1) !== "object") past.current.push(before);
+    changedAt.current = now;
+    ahead.current = [];
+    setSteps((n) => n + 1);
+  }, [edge, clean, amount]);
   const step = useCallback(
     (back: boolean) => {
       if (held.current?.does === "brush") return;
-      if (back ? session.matte_undo() : session.matte_redo()) counted();
+      const [from, to] = back ? [past.current, ahead.current] : [ahead.current, past.current];
+      const last = from.pop();
+      if (!last) return;
+      if (last === "stroke") {
+        to.push(last);
+        if (back ? session.matte_undo() : session.matte_redo()) counted();
+      } else {
+        to.push(was.current);
+        was.current = last;
+        setEdge(last.edge);
+        setClean(last.clean);
+        setAmount(last.amount);
+      }
+      changedAt.current = 0;
+      setSteps((n) => n + 1);
     },
     [session, counted],
   );
+  const lastAt = useRef<[number, number] | null>(null);
   const pageAt = (e: { clientX: number; clientY: number }): [number, number] => {
     const b = host.getBoundingClientRect();
     return [(e.clientX - b.left - view.x) / view.zoom, (e.clientY - b.top - view.y) / view.zoom];
@@ -215,6 +246,7 @@ export function SelectAndMask({
       if (fingers.current.size === 2) {
         if (held.current?.does === "brush") {
           session.matte_undo();
+          past.current.pop();
           counted();
         }
         held.current = null;
@@ -228,7 +260,13 @@ export function SelectAndMask({
     if (pans) return;
     const kind = brush === "edge" ? (e.altKey ? "edge-back" : "edge") : (brush === "keep") !== e.altKey ? "keep" : "drop";
     const [x, y] = pageAt(e);
-    session.matte_press(kind, x, y, width_ / 2);
+    // With Shift, straight from where the last stroke ended.
+    const line = e.shiftKey ? lastAt.current : null;
+    session.matte_press(kind, ...(line ?? [x, y]), width_ / 2);
+    if (line) session.matte_drag(x, y);
+    lastAt.current = [x, y];
+    past.current.push("stroke");
+    ahead.current = [];
     counted();
   };
   const onMove = (e: React.PointerEvent) => {
@@ -264,7 +302,8 @@ export function SelectAndMask({
       // A point every pixel or two of the screen is as fine as is seen.
       if (Math.hypot(at.clientX - h.x, at.clientY - h.y) < 1.5) continue;
       [h.x, h.y] = [at.clientX, at.clientY];
-      session.matte_drag(...pageAt(at));
+      lastAt.current = pageAt(at);
+      session.matte_drag(...lastAt.current);
     }
     setTurn((n) => n + 1);
   };
@@ -308,6 +347,8 @@ export function SelectAndMask({
     if (document.querySelector(".modal-scrim, .sheet-scrim")) return;
     if (e.key === "Escape") {
       e.preventDefault();
+      // In a number it lets go of the number: the whole window went with it.
+      if (t instanceof HTMLInputElement && t.type !== "range" && t.type !== "checkbox") return t.blur();
       if (!busy) cancel();
       return;
     }
@@ -478,10 +519,10 @@ export function SelectAndMask({
               </button>
             ))}
             <span className="matte-steps">
-              <button className="chrome-button icon-only" aria-label="Undo stroke" title={macWords("Undo the last stroke (Ctrl+Z)")} disabled={strokes[0] === 0} onClick={() => step(true)}>
+              <button className="chrome-button icon-only" aria-label="Undo stroke" title={macWords("Undo the last stroke or change (Ctrl+Z)")} disabled={past.current.length === 0} onClick={() => step(true)}>
                 <Icon name="undo" />
               </button>
-              <button className="chrome-button icon-only" aria-label="Redo stroke" title={macWords("Redo the stroke (Ctrl+Shift+Z)")} disabled={strokes[1] === 0} onClick={() => step(false)}>
+              <button className="chrome-button icon-only" aria-label="Redo stroke" title={macWords("Redo it (Ctrl+Shift+Z)")} disabled={ahead.current.length === 0} onClick={() => step(false)}>
                 <Icon name="redo" />
               </button>
             </span>

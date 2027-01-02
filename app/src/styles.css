@@ -697,6 +697,43 @@ body {
   cursor: pointer;
 }
 
+/* The colour in hand and the one behind it, at the foot of the rail, and in
+   sight whatever of the rail is: X and D change them from the keys. */
+.inks {
+  position: sticky;
+  z-index: 2;
+  bottom: -0.45rem;
+  flex: none;
+  width: 2.3rem;
+  height: 2.5rem;
+  margin-top: 0.5rem;
+  box-shadow: 0 0 0 0.3rem var(--panel);
+  background: var(--panel);
+}
+
+.inks input {
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  cursor: pointer;
+  position: absolute;
+  z-index: 1;
+  top: 0;
+  left: 0;
+  width: 1.65rem;
+  height: 1.65rem;
+  margin: 0;
+  background: var(--panel);
+}
+
+.inks .back-swatch {
+  z-index: 0;
+  top: auto;
+  left: auto;
+  right: 0;
+  bottom: 0;
+}
+
 /* Dialogs: dim the app, sit the panel above it, and keep the same rounded
    surfaces the menus use so it reads as part of the same program. */
 .modal-scrim {
@@ -942,6 +979,12 @@ body {
   background: var(--accent);
 }
 
+/* (The plain button's own, further on, took the accent from under it, and
+   left its dark words on a dark window.) */
+.mask-button.primary:hover:not(:disabled) {
+  background: color-mix(in srgb, var(--accent) 88%, var(--text));
+}
+
 /* Align controls: a strip of icon buttons that appears only with a
    multi-selection, since neither word means anything for one layer. */
 .align-bar {
@@ -1073,13 +1116,26 @@ body {
 .topbar-tools:is([data-fit="5"], [data-fit="6"], [data-fit="7"], [data-fit="8"], [data-fit="9"]) .chrome-group[aria-label="Selection"],
 .topbar-tools:is([data-fit="6"], [data-fit="7"], [data-fit="8"], [data-fit="9"]) .chrome-group[aria-label="Before"],
 .topbar-tools:is([data-fit="7"], [data-fit="8"], [data-fit="9"]) .gives-save,
-.topbar-tools:is([data-fit="8"], [data-fit="9"]) .gives-grow {
+.topbar-tools:is([data-fit="8"], [data-fit="9"]) .gives-grow,
+.topbar-tools[data-fit="9"] .docked .brushes,
+.topbar-tools:is([data-fit="7"], [data-fit="8"], [data-fit="9"]) .docked .tool-option-sep {
   display: none;
 }
 
 .topbar-tools:is([data-fit="4"], [data-fit="5"], [data-fit="6"], [data-fit="7"], [data-fit="8"], [data-fit="9"]) .docked .tool-name {
   gap: 0;
   font-size: 0;
+}
+
+/* A brush in a mask, short even so: its sliders narrower, then the way out of
+   the mask (the panel has it), then the numbers beside the sliders. */
+.topbar-tools:is([data-tight="1"], [data-tight="2"], [data-tight="3"]) .docked :is(.paint-softness, .paint-opacity) {
+  width: 2.8rem;
+}
+
+.topbar-tools:is([data-tight="2"], [data-tight="3"]) .gives-in-mask[aria-pressed="true"],
+.topbar-tools[data-tight="3"] .docked :is(.paint-softness, .paint-opacity) ~ * {
+  display: none;
 }
 
 /* Short even so (the wand's, at that size), the rest scrolls under it. */
@@ -1093,6 +1149,53 @@ body {
   .topbar-tools:has(.docked .paint-softness) .chrome-group[aria-label="Zoom"] {
     display: none;
   }
+}
+
+/* A text's font, size, marks and side in the bar. */
+.text-bar {
+  display: flex;
+  flex: none;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.text-bar[hidden] {
+  display: none;
+}
+
+.text-bar select {
+  width: 9.5rem;
+  padding: 0.2rem 0.3rem;
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  font-size: 0.75rem;
+}
+
+.text-bar input[type="color"] {
+  flex: none;
+  width: 2rem;
+  height: 1.35rem;
+  padding: 2px;
+  border: 1px solid var(--border);
+  border-radius: 6px;
+  background: none;
+}
+
+.bar-marks {
+  display: flex;
+  gap: 2px;
+}
+
+.bar-marks .mask-button {
+  display: grid;
+  place-items: center;
+  min-width: 1.6rem;
+}
+
+.topbar-tools:is([data-fit="8"], [data-fit="9"]) .text-bar select {
+  width: 6rem;
 }
 
 .tool-name {
@@ -1194,7 +1297,7 @@ body {
 .panel-head button {
   display: grid;
   place-items: center;
-  width: 1.7rem;
+  width: 1.5rem;
   height: 1.7rem;
   border: 1px solid transparent;
   border-radius: 6px;
@@ -1510,6 +1613,13 @@ body {
 
 .mask-button:hover {
   background: color-mix(in srgb, var(--text) 10%, transparent);
+}
+
+/* Pressed in: Show or Hide, bold, the side a text keeps to. */
+.mask-button.active {
+  background: color-mix(in srgb, var(--accent) 22%, transparent);
+  border-color: color-mix(in srgb, var(--accent) 55%, transparent);
+  color: var(--accent-text);
 }
 
 .ramp-preview {
@@ -2272,6 +2382,18 @@ body:has(.matte-window) .topbar [inert] {
   touch-action: none;
 }
 
+/* Nothing to see: the corner beside it is, and the pointer says it turns. */
+.turn-corner {
+  position: absolute;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  transform: translate(-50%, -50%);
+  cursor: url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' width='20' height='20' fill='none' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='M4 12a6 6 0 1 1 3 4M4 8v4h4' stroke='%23fff' stroke-width='4'/%3E%3Cpath d='M4 12a6 6 0 1 1 3 4M4 8v4h4' stroke='%23000' stroke-width='1.6'/%3E%3C/svg%3E") 10 10, grab;
+  pointer-events: auto;
+  touch-action: none;
+}
+
 /* Gradient geometry: hollow knobs so they read as controls over artwork
    rather than as part of it, and a dashed line for the ramp's axis. */
 .mask-outline {
@@ -2713,6 +2835,8 @@ body:has(.matte-window) .topbar [inert] {
      the scrolling does not clip them. */
   overflow-y: auto;
   overflow-x: hidden;
+  /* (What is brought into view is not left under the two colours.) */
+  scroll-padding-bottom: 3.4rem;
   /* Thin, but there: hidden, nothing said that the rail went on below a
      laptop's window, and a tool's own settings at its foot (the wand's
      tolerance, a polygon's sides) looked not to exist. */
@@ -3506,6 +3630,11 @@ body:has(.matte-window) .topbar [inert] {
   flex: none;
 }
 
+/* The picture is put in when it is made: a finger already down on what it
+   took the place of lost its touch, and the row it held. */
+.layer-kind-icon > * {
+  pointer-events: none;
+}
 .layer-kind-icon {
   display: grid;
   place-items: center;

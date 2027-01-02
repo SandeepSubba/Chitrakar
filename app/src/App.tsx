@@ -1,6 +1,6 @@
 import { ask, askFor, asking, confirmed, isGranted } from "./ask";
 import { cloneElement, Fragment, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
-import { flushSync } from "react-dom";
+import { createPortal, flushSync } from "react-dom";
 import { Icon, IconName } from "./icons";
 import { commaIsDecimal, pixelsPer, plainDigits, readAmount, readWritten } from "./numberText";
 import {
@@ -55,7 +55,6 @@ import { FingerTaps, NONE_HELD, afterPress, wear, type Held } from "./touch";
 import { hostAnswers, onLaunch, takeShared } from "./offline";
 import {
   ALWAYS_SHOWN,
-  KEY_FAMILIES,
   RAIL,
   SELECT_TOOLS,
   SHAPE_TOOLS,
@@ -288,6 +287,24 @@ function ShownField({
   }, [shown]);
   return <input ref={ref} defaultValue={shown} {...props} />;
 }
+
+/** Degrees typed, or a sum of them (90/4): a box of numbers dropped the
+ * sign, and 90/4 turned a layer to 904. */
+const readDegrees = (text: string): number | null => {
+  const bare = text.replace(/°/g, "");
+  return /[a-z]/i.test(bare) ? null : readAmount(bare, "px", 96, commaIsDecimal());
+};
+const notDegrees = (text: string) => `“${text}” is not an angle the editor can read: a number, or a sum of them (90/4).`;
+/** The arrows step such a box, as they do a box of numbers. */
+const degreesStep = (e: React.KeyboardEvent<HTMLInputElement>) => {
+  if ((e.key !== "ArrowUp" && e.key !== "ArrowDown") || e.altKey || e.ctrlKey || e.metaKey) return;
+  const now = readDegrees(e.currentTarget.value);
+  if (now === null) return;
+  e.preventDefault();
+  const step = (e.key === "ArrowUp" ? 1 : -1) * (e.shiftKey ? 1 : 0.1);
+  e.currentTarget.value = String(Math.round((now + step) * 10) / 10);
+  e.currentTarget.dataset.typed = "1";
+};
 
 /** `next` with the alpha `was` had. A colour well knows only the
  * colour, so recolouring a translucent fill, stroke or stop through one
@@ -1858,6 +1875,10 @@ if (typeof window !== "undefined") {
  * Tab, an arrow or Home/End, reached; given back by a window, it is
  * what it was. */
 const clickedControls = new WeakSet<Element>();
+/** Lists something has been chosen from with the pointer, and not opened
+ * since: a letter there is a tool's again. Left to the list, V after a font
+ * chosen in the bar was the next font beginning with one. */
+const chosenLists = new WeakSet<Element>();
 /** Whether Enter or Space on what has the focus is its own: a button, a
  * drop-down or a tick box reached with the keyboard, and any row of a menu.
  * One only clicked keeps the focus without showing it, and the key is the
@@ -2026,6 +2047,7 @@ if (typeof window !== "undefined") {
     "pointerdown",
     (e) => {
       pressedLast = true;
+      if (e.target instanceof Element) chosenLists.delete(e.target);
       // A press on the control that has the focus already brings no
       // focusin, and a control reached with Tab and then clicked is
       // clicked.
@@ -2041,9 +2063,17 @@ if (typeof window !== "undefined") {
     (e) => {
       if (e.code === "Space") return;
       pressedLast = false;
+      if (e.target instanceof Element && (e.key === "Enter" || e.key.startsWith("Arrow") || MOVES_FOCUS.has(e.key))) chosenLists.delete(e.target);
       if (!MOVES_FOCUS.has(e.key)) return;
       navigating = true;
       setTimeout(() => (navigating = false), 0);
+    },
+    true,
+  );
+  window.addEventListener(
+    "change",
+    (e) => {
+      if (e.target instanceof HTMLSelectElement && pressedLast && clickedControls.has(e.target)) chosenLists.add(e.target);
     },
     true,
   );
@@ -2413,6 +2443,22 @@ function giveTypingBack(): void {
     return;
   }
   if (kept.el.isConnected && kept.el.defaultValue === kept.was) kept.el.value = kept.typed;
+}
+
+/** The languages words can be broken in (`hyphens.rs`), by name, those this
+ * person's browser is set to first. */
+let hyphenNames: [string, string][] | null = null;
+function hyphenLanguages(): [string, string][] {
+  if (hyphenNames) return hyphenNames;
+  const codes =
+    "be bg ca cs da de el en es et fi fr gl hr is it ka ku la lt mn nl pl pt ru sk sl sq sr sv tk tr uk".split(" ");
+  const names = new Intl.DisplayNames(["en"], { type: "language" });
+  const own = navigator.languages.map((l) => l.slice(0, 2).toLowerCase());
+  const place = (c: string) => (own.includes(c) ? own.indexOf(c) : own.length);
+  hyphenNames = codes
+    .map((c): [string, string] => [c, names.of(c) ?? c])
+    .sort((a, b) => place(a[0]) - place(b[0]) || a[1].localeCompare(b[1]));
+  return hyphenNames;
 }
 
 /** Drops what was typed into such a field and not yet settled. */
@@ -3996,9 +4042,9 @@ const COMMAND_ROWS = new Set([
   // two steps of Arrange were listed again under "Everything else" with
   // no chord, and one given a chord there showed two.
   "new", "new-doc", "bring-forward", "send-backward", "open", "save", "save-as", "export", "export-png", "print", "undo", "redo",
-  "cut", "copy", "paste", "duplicate", "copy-style", "paste-style",
+  "cut", "copy", "paste", "paste-in-place", "duplicate", "copy-style", "paste-style",
   "find-replace", "select-all", "deselect", "pick-inverse", "bring-front", "send-back",
-  "group", "ungroup", "clip", "zoom-in", "zoom-out", "actual-size", "fit",
+  "group", "ungroup", "clip", "merge-layers", "zoom-in", "zoom-out", "actual-size", "fit",
   "prefs", "keys",
 ]);
 
@@ -4081,7 +4127,7 @@ const NEEDS_A_LAYER = new Set([
   "cut", "copy", "delete",
   "duplicate", "instance", "copy-style", "paste-style", "same-fill", "same-stroke", "same-kind",
   "pick-from-layer", "pick-layer-mask", "group", "ungroup", "bring-front", "bring-forward",
-  "send-backward", "send-back", "flip-h", "flip-v", "mirror-right", "mirror-below", "divide", "square-corners", "mask-rect",
+  "send-backward", "send-back", "flip-h", "flip-v", "mirror-right", "mirror-below", "divide", "square-corners", "mask-brush", "mask-rect",
   "mask-ellipse", "mask-linear", "mask-radial", "mask-from-picked", "hide-picked",
   "mask-remove", "clip", "keep-style", "join-paths", "cut-path", "offset-path",
   "simplify-path", "repeat", "blend-shapes", "text-to-shapes", "outline-stroke",
@@ -4770,6 +4816,7 @@ export function App() {
    * rule of a table was four pixels wide again. */
   const lineHeld = useRef<Stroke | null>(null);
   /** The digit pressed last with Move in hand, for two to be one number. */
+  const inkKeys = useRef<(key: "x" | "d") => void>(() => {});
   const digitPressed = useRef<{ digit: string; at: number; of: string } | null>(null);
   const painting = tool === "Paint" || tool === "Eraser";
   const cloning = tool === "Clone" || tool === "Heal";
@@ -4986,6 +5033,15 @@ export function App() {
   useEffect(() => {
     if (maskHeld !== null && maskHeld !== selected) setMaskHeld(null);
   }, [selected, maskHeld]);
+  /** In a mask the brush shows, or hides: white and black, as Photoshop and
+   * Affinity have them. A mask just taken in hand is shown more of. */
+  const [maskHides, setMaskHides] = useState(false);
+  /** Or of one just added to brush in, which shows everything: hides. */
+  const hideFirst = useRef(false);
+  useEffect(() => {
+    setMaskHides(hideFirst.current);
+    hideFirst.current = false;
+  }, [maskHeld]);
   const [cmyk, setCmyk] = useState(false);
   /** Which top-level menu is open, if any. */
   const [openMenu, setOpenMenu] = useState<MenuId | null>(
@@ -5063,19 +5119,13 @@ export function App() {
   /** The tool keys as they stand, the person's rebindings over the
    * defaults: what the keyboard handler, the rail's tooltips and the
    * keys sheet all read. */
-  const keys = useMemo(() => boundKeys(prefs.toolKeys), [prefs.toolKeys]);
+  const keys = useMemo(() => boundKeys(prefs.toolKeys, prefs.keySet), [prefs.toolKeys, prefs.keySet]);
   const TOOL_HINT = keys.hint;
   /** A tool's tooltip: its name and its key, or its name alone when
    * another tool has taken its key — "Rect ()" said nothing. */
   // A tool that shares its key is reached by the key and then Shift+the
   // key along its family: "Knife (A)" picked the Node tool.
-  const toolTitle = (t: Tool) => {
-    const k = TOOL_HINT[t];
-    if (!k) return t;
-    const at = KEY_FAMILIES.find((f) => f.includes(t))?.indexOf(t) ?? 0;
-    if (at <= 0) return `${t} (${k})`;
-    return `${t} (${k}, then Shift+${k}${at > 1 ? ` ×${at}` : ""})`;
-  };
+  const toolTitle = (t: Tool) => (TOOL_HINT[t] ? `${t} (${TOOL_HINT[t]})` : t);
   /** The command chords as they stand, and what a menu row writes for
    * one: the person's rebindings over what each shipped with. */
   const chords = useMemo(
@@ -6736,7 +6786,7 @@ export function App() {
     const taken = new Set(kept);
     let n = kept.length + 1;
     while (taken.has(`Region ${n}`)) n++;
-    const answer = typeof typed === "string" ? typed : askFor("Keep what is picked out as:", `Region ${n}`, keepSelection);
+    const answer = typeof typed === "string" ? typed : askFor("Save selection as:", `Region ${n}`, keepSelection);
     if (answer === null) return;
     const name = answer.trim() || `Region ${n}`;
     if (taken.has(name) && !confirmed(`A region called “${name}” is kept already. Keep what is picked out now in its place?`, () => keepSelection(name))) return;
@@ -6810,10 +6860,10 @@ export function App() {
         }
         alert(
           layer && (layer.locked || !layer.visible)
-            ? `Select similar: locked and hidden layers are not picked by it, and \u201c${layer.name}\u201d is ${layer.locked ? "locked" : "hidden"}.`
+            ? `Similar layers: locked and hidden layers are not picked by it, and \u201c${layer.name}\u201d is ${layer.locked ? "locked" : "hidden"}.`
             : what === "kind"
-              ? "Select similar: nothing here is like the picked layer."
-              : `Select similar: the picked layer has no ${what} colour to match.`,
+              ? "Similar layers: nothing here is like the picked layer."
+              : `Similar layers: the picked layer has no ${what} colour to match.`,
         );
         return;
       }
@@ -7252,10 +7302,10 @@ export function App() {
     refresh(session);
     return (added?.id as NodeId) ?? null;
   };
-  const fillSelection = () => {
+  const fillSelection = (ink?: AuthoredColor) => {
     if (!session) return;
     try {
-      const paint = currentInk();
+      const paint = ink ?? currentInk();
       const id = session.fill_selection(JSON.stringify(paint)) as number;
       settleIntoFrames(session, [id as NodeId]);
       setSelected(id as NodeId);
@@ -7711,6 +7761,18 @@ export function App() {
     if (units === "px") return Math.min(1000, Math.max(40, Math.round(seen)));
     return Math.min(1000, (Math.max(12, Math.ceil((seen * 72) / typedAt)) * typedAt) / 72);
   };
+  /** The ink in hand for words begun here, or black or white where it is so
+   * near what they would lie on that they could not be read: black on a
+   * black poster, which is the colour most start with. */
+  const inkSeenAt = (x: number, y: number): AuthoredColor => {
+    const rgb = (hex: string) => [1, 3, 5].map((i) => parseInt(hex.slice(i, i + 2), 16));
+    const ink = rgb(fill);
+    const under = [[4, 4], [20, 10], [60, 20]]
+      .map(([dx, dy]) => rgb((session && colorUnder(session, x + dx, y + dy)) ?? "#ffffff"))
+      .sort((a, b) => a[0] + a[1] + a[2] - (b[0] + b[1] + b[2]))[1];
+    if (Math.hypot(...ink.map((v, i) => v - under[i])) > 48) return currentInk();
+    return inkOf((under[0] * 299 + under[1] * 587 + under[2] * 114) / 1000 < 128 ? "#ffffff" : "#000000");
+  };
   const dropText = (x: number, y: number, pasted?: { words?: string; size?: number; width: number; looks?: { said: StyledWords; own: boolean } }) => {
     if (!session) return;
     // A path half drawn goes in before it: put down after, by the change
@@ -7755,7 +7817,7 @@ export function App() {
               // Or the size last given to text in this document; and in
               // whole points on a page measured for paper.
               size: pasted?.size ?? newTypeSize([x, y]) / emShare(fontNames.includes(prefs.textFont) ? prefs.textFont : ""),
-              fill: currentInk(),
+              fill: pasted ? currentInk() : inkSeenAt(x, y),
               align: "Left",
               line_height: 1,
               letter_spacing: 0,
@@ -8309,8 +8371,9 @@ export function App() {
       // A single letter is a tool switch, but only when it isn't being typed
       // into something: a text layer's content is edited in a textarea and a
       // layer is renamed in an input, and both contain the letters below.
-      const typing =
-        isTextEntry(e.target) || e.target instanceof HTMLSelectElement;
+      const chosen = e.target instanceof HTMLSelectElement && chosenLists.has(e.target);
+      const typing = isTextEntry(e.target) || (e.target instanceof HTMLSelectElement && !chosen);
+      if (chosen && e.key.length === 1 && e.key !== " " && !e.ctrlKey && !e.metaKey && !e.altKey) e.preventDefault();
       // A bracket typed with AltGr (which Windows reports as Ctrl and Alt
       // together) or with Option on a Mac, as German and many other
       // layouts type them, is still the bracket: the brush did not
@@ -8349,7 +8412,7 @@ export function App() {
           // at the press rather than the one this closure was built with.
           const shifted = e.shiftKey;
           setTool((held) => {
-            const family = KEY_FAMILIES.find((f) => f.includes(shortcut));
+            const family = keys.families.find((f) => f.includes(shortcut));
             if (shifted && family && family.includes(held)) {
               return family[(family.indexOf(held) + 1) % family.length];
             }
@@ -8364,7 +8427,11 @@ export function App() {
         // person has given the digit to a tool.
         if (!shortcut && !e.shiftKey && /^[0-9]$/.test(pressed) && (painting || cloning)) {
           e.preventDefault();
-          setPaintOpacity(pressed === "0" ? 1 : Number(pressed) / 10);
+          // 4 and 5 pressed together are 45, as with Move.
+          const last = digitPressed.current;
+          const two = last && e.timeStamp - last.at < 600 && last.of === "paint" && !e.repeat;
+          setPaintOpacity(two ? Math.max(1, Number(last.digit + pressed)) / 100 : pressed === "0" ? 1 : Number(pressed) / 10);
+          digitPressed.current = two ? null : { digit: pressed, at: e.timeStamp, of: "paint" };
         }
         // And with Move in hand, how much of the picked layers shows: 4 is 40,
         // 4 and 5 pressed together 45, and 0 all of them.
@@ -8400,6 +8467,18 @@ export function App() {
           // of its own (to 64), and the keys changed the paint brush's.
           if (tool === "Brush") setBrushSize(step(64));
           else setPaintSize(step(1000));
+        }
+        // With shift, how hard its edge is, a quarter at a time.
+        if ((e.key === "{" || e.key === "}") && (painting || cloning)) {
+          e.preventDefault();
+          setPaintSoftness((s) => Math.max(0, Math.min(1, Math.round((s + (e.key === "{" ? 0.25 : -0.25)) * 4) / 4)));
+        }
+        // The colour in hand and the one behind it changed about, and the
+        // two put back to black and white. In a mask the brush shows or
+        // hides, which is what its white and black are.
+        if (!shortcut && !e.shiftKey && !e.repeat && (pressed === "x" || pressed === "d")) {
+          e.preventDefault();
+          inkKeys.current(pressed as "x" | "d");
         }
       }
       // Undo and redo come off the same table the file and layer keys
@@ -8549,9 +8628,11 @@ export function App() {
       } else if (fired === "deselect") {
         // (With no region to let go of, leaving the box takes what was
         // typed: taken here as well, a layer moved by the number twice.)
+        // The layers stay picked, as they do in Photoshop: pressed once more
+        // than there was a region to let go of, the next command had no layer.
         if (typing && session && session.selection_json() !== "null") settleTyped();
         e.preventDefault();
-        deselectAll();
+        if (session?.pick_none()) refresh(session);
       }
       // "?" opens the sheet of shortcuts, and closes it again — by its
       // chord, or by "?" wherever a keyboard puts it while the chord is
@@ -8899,6 +8980,25 @@ export function App() {
     return () => window.removeEventListener("wheel", onWheel);
   }, []);
 
+  const wheelWay = useRef(prefs.wheel);
+  /** Whether a turn of the wheel is two fingers on a trackpad: small steps,
+   * sideways as well, and told from a mouse's notches, which come as whole
+   * ones. A swipe that gathers speed goes on being one. */
+  const padAt = useRef(0);
+  const byTrackpad = (e: WheelEvent): boolean => {
+    const ticks = (e as WheelEvent & { wheelDeltaY?: number }).wheelDeltaY ?? 0;
+    const thirds = e.deltaY * 3;
+    const notch =
+      e.deltaX === 0 &&
+      (e.deltaMode !== 0 ||
+        Math.abs(e.deltaY) >= 50 ||
+        (ticks !== 0 && ticks % 120 === 0) ||
+        (Math.abs(e.deltaY) >= 33 && Math.abs(thirds - Math.round(thirds)) < 0.01));
+    const pad = !notch || (e.deltaMode === 0 && e.timeStamp - padAt.current < 250);
+    if (pad) padAt.current = e.timeStamp;
+    return pad;
+  };
+  wheelWay.current = prefs.wheel;
   // Wheel zoom toward the cursor. Attached manually: React wheel listeners
   // are passive, and we must preventDefault to stop page scroll.
   useEffect(() => {
@@ -8906,6 +9006,19 @@ export function App() {
     if (!host) return;
     const onWheel = (e: WheelEvent) => {
       e.preventDefault();
+      // Two fingers on a trackpad move the page, as they do in Photoshop and
+      // Affinity, and the wheel of a mouse zooms; or as Preferences has it.
+      // Ctrl (which a pinch is sent as) and Alt zoom either way, and Shift
+      // goes sideways where the wheel scrolls.
+      const way = wheelWay.current;
+      const scrolls = way === "scroll" || (way === "auto" && byTrackpad(e));
+      if (scrolls && !e.ctrlKey && !e.metaKey && !e.altKey) {
+        const unit = e.deltaMode === 1 ? 33 : e.deltaMode === 2 ? 400 : 1;
+        // (A Mac turns the two about itself with Shift held.)
+        const [dx, dy] = e.shiftKey && e.deltaX === 0 ? [e.deltaY, 0] : [e.deltaX, e.deltaY];
+        setView((v) => ({ ...v, x: v.x - dx * unit, y: v.y - dy * unit }));
+        return;
+      }
       const rect = host.getBoundingClientRect();
       const cx = e.clientX - rect.left;
       const cy = e.clientY - rect.top;
@@ -9836,8 +9949,12 @@ export function App() {
     e.button === 1 ||
     // The hand is the space bar made into a tool: for a finger, which
     // has no space bar, and for a hand that would rather not hold one.
-    (e.button === 0 && (spaceRef.current || tool === "Hand")) ||
+    (e.button === 0 && ((spaceRef.current && !spaceZooms(e)) || tool === "Hand")) ||
     fingerPans(e);
+  /** Ctrl or Alt with the space bar is the Zoom tool for the moment, in or
+   * out, as it is in Photoshop. */
+  const spaceZooms = (e: React.PointerEvent) =>
+    spaceRef.current && e.button === 0 && e.pointerType !== "touch" && (e.ctrlKey || e.metaKey || e.altKey);
 
   /** Whether a pen has touched this screen, this visit. */
   const penSeenRef = useRef(false);
@@ -11216,6 +11333,8 @@ export function App() {
   const tapDrifts = (e: React.PointerEvent): boolean =>
     e.pointerType !== "mouse" && handleWobble.current?.id === e.pointerId && !handleWobble.current.free;
   const onCanvasPointerDown = (e: React.PointerEvent) => {
+    // A stroke between two digits, and they are two numbers.
+    digitPressed.current = null;
     if (rejectPalm(e)) {
       e.stopPropagation();
       return;
@@ -11339,7 +11458,7 @@ export function App() {
         return;
       }
     }
-    if (tool === "Zoom") {
+    if (tool === "Zoom" || spaceZooms(e)) {
       const [hx, hy] = canvasPoint(e);
       // Alt steps back at once. Otherwise the press waits to see whether
       // it is a click, which steps in, or a drag, whose box is then
@@ -11814,7 +11933,7 @@ export function App() {
           (paintSize / 2) * pressed(e),
           JSON.stringify(currentInk()),
           paintSoftness,
-          erasing !== inverted,
+          (erasing || (maskInHand && maskHides)) !== inverted,
           onMask,
         );
         if (paintOpacity < 1) session.paint_opacity(paintOpacity);
@@ -15260,7 +15379,8 @@ export function App() {
       // meant to be pure, and React may run it twice.
       if (drag.active && drag.over !== null) {
         layerDragDone.current = Date.now();
-        dropLayer(drag.id, drag.over, drag.where);
+        if (ev.altKey && session && !drag.finger) dropCopy(drag.id, drag.over, drag.where);
+        else dropLayer(drag.id, drag.over, drag.where);
       }
     };
     list?.addEventListener("scroll", onScroll);
@@ -15394,6 +15514,49 @@ export function App() {
     } catch (err) {
       alert(`Move: ${said(err)}`);
     }
+  };
+  /** A row dragged with Alt held drops a copy of it, and leaves it where it
+   * was: one step. */
+  const dropCopy = (id: NodeId, over: NodeId, where: "above" | "below" | "into") => {
+    if (!session) return;
+    const ids = withoutNested(rowsCarried(id));
+    const onto = layerAt(over);
+    if (!onto) return;
+    const inside = where === "into" || (where === "below" && shownOpen(onto.id));
+    const into = inside ? onto.id : onto.parent;
+    try {
+      const copies = Array.from(session.duplicate_nodes(new Float64Array(ids), false)) as NodeId[];
+      copyMade(copies, ids);
+      const now = JSON.parse(session.layers_json()) as LayerInfo[];
+      const at = now.find((l) => l.id === onto.id)!;
+      const slot = inside ? now.filter((l) => l.parent === into).length : where === "above" ? at.index + 1 : at.index;
+      const mark = session.history_mark();
+      withPages(() => session.reparent_all(Float64Array.from(copies), into, slot));
+      if (session.history_mark() !== mark) session.merge_last();
+      unfoldTo(into);
+      setSelected(copies[0] ?? null);
+      setMultiSel(copies.slice(1));
+      refresh(session);
+    } catch (err) {
+      alert(`Duplicate: ${said(err)}`);
+      refresh(session);
+    }
+  };
+  /** Ctrl and a press on a layer's picture, or its mask's, picks out of the
+   * page what it covers, as Photoshop and Affinity do; Shift with it adds,
+   * and Alt takes away. */
+  const loadOutline = (e: React.MouseEvent, id: NodeId, ofMask: boolean): boolean => {
+    if (!session || !(e.ctrlKey || e.metaKey)) return false;
+    e.stopPropagation();
+    const how = e.shiftKey ? (e.altKey ? "intersect" : "union") : e.altKey ? "subtract" : "replace";
+    try {
+      if (ofMask) session.pick_layer_mask(id, how);
+      else session.pick_from_layer(id, how);
+      refresh(session);
+    } catch (err) {
+      alert(`Select: ${said(err)}`);
+    }
+    return true;
   };
   /** Where a row was dropped is unfolded, as a layer picked inside a folded
    * group is: dropped into one folded, the picked layer had no row. */
@@ -16857,6 +17020,9 @@ export function App() {
           case "export":
             exportPng();
             return;
+          case "merge-down":
+            mergeDown();
+            return;
           case "export-window":
             openExport();
             return;
@@ -16933,10 +17099,29 @@ export function App() {
       ) {
         return;
       }
+      // Alt and a bracket picks the layer under the one picked, or over it.
+      // (Where a bracket is itself typed with AltGr, Ctrl comes with it.)
+      if (!typing && e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey && !onAMac() && (e.code === "BracketLeft" || e.code === "BracketRight")) {
+        const me = layerAt(selected);
+        const beside = layers.filter((l) => l.parent === (me?.parent ?? session?.root_id)).sort((a, b) => a.index - b.index);
+        const at = beside.findIndex((l) => l.id === selected);
+        const up = e.code === "BracketRight";
+        const next = at < 0 ? beside[up ? 0 : beside.length - 1] : beside[at + (up ? 1 : -1)];
+        if (next) {
+          e.preventDefault();
+          setSelected(next.id as NodeId);
+          setMultiSel([]);
+        }
+        return;
+      }
       if (!typing && (e.key === "Delete" || e.key === "Backspace")) {
         e.preventDefault();
         // With a modifier held it is somebody else's chord — Alt+Backspace
         // is Photoshop's fill — and it deleted the picked layer whole.
+        if (e.key === "Backspace" && !e.shiftKey && e.altKey !== (e.ctrlKey || e.metaKey) && !(tool === "Pen" && penPoints.length > 0)) {
+          fillWith(!e.altKey);
+          return;
+        }
         if (e.altKey || e.ctrlKey || e.metaKey || e.shiftKey) return;
         // With a path half drawn, the key takes back its last anchor —
         // what it does in every pen tool — and never the picked layer.
@@ -16986,6 +17171,30 @@ export function App() {
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
+  });
+
+  /** Held down, or pressed with the other button, a slot of several tools
+   * opens the rest of them, as in every editor that has such slots. */
+  const slotHeld = useRef(false);
+  const slotTimer = useRef(0);
+  const slotHold = (several: boolean, open: () => void) => ({
+    onPointerDown: (e: React.PointerEvent) => {
+      slotHeld.current = false;
+      clearTimeout(slotTimer.current);
+      if (!several || e.button !== 0) return;
+      slotTimer.current = window.setTimeout(() => {
+        slotHeld.current = true;
+        open();
+      }, 350);
+    },
+    onPointerUp: () => clearTimeout(slotTimer.current),
+    onPointerLeave: () => clearTimeout(slotTimer.current),
+    onContextMenu: (e: React.MouseEvent) => {
+      if (!several) return;
+      e.preventDefault();
+      clearTimeout(slotTimer.current);
+      open();
+    },
   });
 
   /** The layer row the keyboard's focus last arrived on since the layers
@@ -17265,6 +17474,27 @@ export function App() {
           id,
           t0: toTransform(session.transform_of(id)),
         }));
+      // With Alt, a copy goes and what was picked stays, as Alt and a drag.
+      if (e.altKey && !e.ctrlKey && !e.metaKey && tool === "Move" && moving.length > 0 && !e.repeat) {
+        try {
+          const ids = withoutNested(moving.map((m) => m.id));
+          const copies = Array.from(session.duplicate_nodes(new Float64Array(ids), false)) as NodeId[];
+          copyMade(copies, ids);
+          const moves = translateAll(
+            copies.map((id) => ({ id, t0: toTransform(session.transform_of(id)) })),
+            step[0] * k,
+            step[1] * k,
+          );
+          sendCommand(session, moves.length === 1 ? moves[0] : { Batch: moves });
+          session.merge_last();
+          setSelected(copies[0] ?? null);
+          setMultiSel(copies.slice(1));
+          refresh(session);
+        } catch (err) {
+          alert(`Duplicate: ${said(err)}`);
+        }
+        return;
+      }
       const cmds = translateAll(moving, step[0] * k, step[1] * k);
       if (cmds.length > 0) run(cmds.length === 1 ? cmds[0] : { Batch: cmds });
     };
@@ -17378,7 +17608,7 @@ export function App() {
   /** Join the two picked paths at their nearest ends, or close one. */
   const joinPaths = () => {
     if (!session || selectionSet.length === 0 || selectionSet.length > 2) {
-      alert("Join: pick one open path to close, or two to join");
+      alert("Join paths: pick one open path to close, or two to join");
       return;
     }
     const [a, b] = [selectionSet[0], selectionSet[1] ?? selectionSet[0]];
@@ -17394,7 +17624,7 @@ export function App() {
       setMultiSel([]);
       refresh(session);
     } catch (err) {
-      alert(`Join: ${said(err)}`);
+      alert(`Join paths: ${said(err)}`);
     }
   };
 
@@ -17462,16 +17692,16 @@ export function App() {
   const blendSelection = (given?: unknown) => {
     if (!session) return;
     if (selectionSet.length !== 2) {
-      alert("Blend: pick exactly two shapes");
+      alert("Blend shapes: pick exactly two shapes");
       return;
     }
     // Refused before the question, not after it was answered.
     if (!groupable) {
-      alert("Blend: the two shapes are in different groups — blended shapes have to be in the same group.");
+      alert("Blend shapes: the two shapes are in different groups — blended shapes have to be in the same group.");
       return;
     }
     if (selectionSet.some((id) => layerAt(id)?.kind !== "vector")) {
-      alert("Blend: only shapes can be blended — a picture or a block of text cannot.");
+      alert("Blend shapes: only shapes can be blended — a picture or a block of text cannot.");
       return;
     }
     const answer =
@@ -17481,12 +17711,12 @@ export function App() {
     const steps = typed ?? NaN;
     // (Half a shape was made one, and two and a half were three.)
     if (!Number.isInteger(steps) || steps < 1) {
-      alert(`Blend: “${answer}” is not a number of shapes — type a whole number, one or more, such as 5.`);
+      alert(`Blend shapes: “${answer}” is not a number of shapes — type a whole number, one or more, such as 5.`);
       return;
     }
     // A hundred at the most, said rather than quietly made instead.
     if (steps > 100) {
-      alert(`Blend: ${steps} is more shapes than a blend makes — a hundred at the most.`);
+      alert(`Blend shapes: ${steps} is more shapes than a blend makes — a hundred at the most.`);
       return;
     }
     try {
@@ -17495,7 +17725,7 @@ export function App() {
       setMultiSel([]);
       refresh(session);
     } catch (err) {
-      alert(`Blend: ${said(err)}`);
+      alert(`Blend shapes: ${said(err)}`);
     }
   };
 
@@ -17571,7 +17801,7 @@ export function App() {
     if (!session || selected === null) return;
     const layer = layerAt(selected);
     if (!layer || layer.kind !== "raster") {
-      alert("Trace the picture: pick a picture first");
+      alert("Picture to shapes: pick a picture first");
       return;
     }
     setTraceFor({ id: selected, name: layer.name });
@@ -17588,7 +17818,7 @@ export function App() {
       setMultiSel([]);
       refresh(session);
     } catch (err) {
-      alert(`Trace the picture: ${said(err)}`);
+      alert(`Picture to shapes: ${said(err)}`);
     }
   };
 
@@ -17645,8 +17875,30 @@ export function App() {
   /** Draw the picked layers into one picture that takes their place —
    * merging, and with one layer picked, turning it into pixels that can
    * be painted on. The picture is picked after it. */
-  const mergeLayers = () => {
+  /** Merge what is picked; one layer alone goes into the one under it, as
+   * Ctrl+E does in Photoshop and Affinity. */
+  const mergeDown = () => {
     if (!session || selectionSet.length === 0) return;
+    if (selectionSet.length > 1) {
+      mergeLayers();
+      return;
+    }
+    const me = layerAt(selectionSet[0]);
+    if (!me) return;
+    const under = layers
+      .filter((l) => l.parent === me.parent && l.index < me.index && l.visible)
+      .sort((a, b) => b.index - a.index)[0];
+    if (!under) {
+      alert("Merge down: there is no layer under this one that shows.");
+      return;
+    }
+    mergeThese([me.id as NodeId, under.id as NodeId], [me.id as NodeId]);
+  };
+  const mergeLayers = () => mergeThese(selectionSet);
+  /** `picked` is what an undo picks again: merged down, the layer alone. */
+  const mergeThese = (selectionSet: NodeId[], picked = selectionSet) => {
+    if (!session || selectionSet.length === 0) return;
+    const mergeLayers = () => mergeThese(selectionSet, picked);
     const refused = session.takes_none("merge", new Float64Array(selectionSet));
     if (!refused && !copiesAllow(showingOf(selectionSet), "merging", mergeLayers)) return;
     // (One layer alone keeps its blend on its picture, and an adjustment
@@ -17666,12 +17918,17 @@ export function App() {
       // A picture alone is pixels already: no step, and said, where the
       // row did nothing with no word.
       if (selectionSet.length === 1 && session.history_mark() === before) {
-        alert("Merge: a picture alone is pixels already — there is nothing to merge it with.");
+        alert("That picture is pixels already: there is nothing in it to rasterize, and nothing picked with it to merge.");
       }
-      madeOver(session, id as NodeId, selected, selectionSet);
+      madeOver(session, id as NodeId, selected, picked);
       setSelected(id);
       setMultiSel([]);
       refresh(session);
+      if (session.merge_moved()) {
+        alert(
+          "Merge: a blend among those layers worked on what is under them all as well, where they let it through, and in one picture it cannot, so the page looks a little different there. Undo brings the layers back.",
+        );
+      }
       if (session.merge_dimmed()) {
         alert(
           "Merge: part of what was merged was brighter than white and see-through. A picture stops at white, so it is a little darker there now; Undo brings the layers back.",
@@ -18288,6 +18545,16 @@ export function App() {
     start: number;
   } | null>(null);
 
+  /** Where a press just past a corner began, until it has moved. */
+  const cornerPress = useRef<[number, number] | null>(null);
+  /** Whether a press just outside a corner is for what lies there, another
+   * layer or the page, rather than to turn the picked one. */
+  const notToTurn = (e: React.PointerEvent): boolean => {
+    if (e.button > 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || spaceRef.current) return true;
+    const [x, y] = docPoint(e);
+    const hit = session?.hit_test_near(x, y, LINE_REACH / view.zoom);
+    return hit !== undefined && hit !== null && hit !== selected;
+  };
   const onRotatePointerDown = (e: React.PointerEvent) => {
     if (handleRefuses(e)) return;
     if (!session || selected === null || !selBounds || selBounds.length !== 4)
@@ -19261,6 +19528,52 @@ export function App() {
       : flat;
   };
 
+  /** The colour behind the one in hand, as Photoshop's background colour:
+   * X brings it forward, and Ctrl+Backspace fills with it. */
+  const [backInk, setBackInk] = useState<{ hex: string; from: string | null }>({ hex: "#ffffff", from: null });
+  const swapInks = () => {
+    setBackInk({ hex: fill, from: inkFrom });
+    setFill(backInk.hex);
+    setInkFrom(backInk.from);
+  };
+  inkKeys.current = (key) => {
+    if (maskInHand && painting) setMaskHides(key === "x" ? !maskHides : false);
+    else if (key === "x") swapInks();
+    else {
+      setFill("#000000");
+      setInkFrom(null);
+      setBackInk({ hex: "#ffffff", from: null });
+    }
+  };
+  // Black, white or a grey chosen with a mask in hand says which of the two is
+  // meant: a dark one hides and a light one shows. (A blue is a colour for
+  // something else, and hides nothing.)
+  const inkWas = useRef(fill);
+  useEffect(() => {
+    if (inkWas.current === fill) return;
+    inkWas.current = fill;
+    if (!maskInHand) return;
+    const n = parseInt(fill.slice(1, 7), 16);
+    const of = [(n >> 16) & 255, (n >> 8) & 255, n & 255];
+    if (Math.max(...of) - Math.min(...of) < 24) setMaskHides(of[1] < 128);
+  }, [fill, maskInHand]);
+  /** Alt+Backspace and Ctrl+Backspace: what is picked out of the page filled
+   * with the colour in hand or the one behind it, or else the picked shapes
+   * and words given it. */
+  const fillWith = (behind: boolean) => {
+    const [hex, from] = behind ? [backInk.hex, backInk.from] : [fill, inkFrom];
+    const named = from && swatches.some((w) => w.name === from) ? from : undefined;
+    if (antRings.length > 0) {
+      const flat = inkOf(hex);
+      fillSelection(named ? { Named: { name: named, means: flat } } : flat);
+      return;
+    }
+    if (selectionSet.length === 0) return;
+    applyColour(hex, named);
+    setFill(fill);
+    setInkFrom(inkFrom);
+  };
+
   /** What a colour changed in the panel reaches of several picked layers:
    * from a block of text the blocks of text, and from a shape the shapes.
    * Nothing, where the first has no colour of its own. */
@@ -19912,6 +20225,26 @@ export function App() {
         },
       },
     });
+  };
+
+  /** A mask as Photoshop's and Affinity's button makes one: of what is
+   * picked out of the page where something is, else one that shows all of
+   * the layer, to be brushed out with the Paint tool in hand. */
+  const brushMask = () => {
+    if (!session || !selectedLayer) return;
+    if (antRings.length > 0) {
+      maskFromSelection(false);
+      return;
+    }
+    if (maskLocked()) return;
+    if (selectedMask !== null) {
+      setMaskHeld(selectedLayer.id as NodeId);
+      return;
+    }
+    run({ SetMask: { id: selectedLayer.id, mask: { kind: { Painted: { strokes: [] } }, invert: false } } });
+    setMaskHeld(selectedLayer.id as NodeId);
+    hideFirst.current = true;
+    setTool("Paint");
   };
 
   /** Make the picked shape the mask of the layer under it: the shape
@@ -24396,7 +24729,7 @@ export function App() {
         SEP,
         // What a selection is filled or outlined with, as Photoshop's
         // Edit menu has them.
-        item("fill-picked", "fill", "Fill selection", fillSelection),
+        item("fill-picked", "fill", "Fill selection", () => fillSelection()),
         item("stroke-picked", "pen", "Stroke selection…", openStroke),
         SEP,
         item("find-replace", "text", "Find and replace…", () => setFindOpen(true), hint("find-replace")),
@@ -24559,6 +24892,7 @@ export function App() {
         ]),
         SEP,
         sub("mask", "mask", "Mask", [
+          item("mask-brush", "paint", "Add mask to brush in", brushMask),
           item("mask-rect", "mask", "Add rectangle mask", () => addMask("rect")),
           item("mask-ellipse", "mask", "Add ellipse mask", () => addMask("ellipse")),
           // Lightroom's graduated and radial filters: an adjustment layer
@@ -24642,7 +24976,10 @@ export function App() {
                 : []),
             ]
           : []),
-        item("merge-layers", "image", "Merge layers", mergeLayers),
+        // Photoshop's pair: into the layer under it or, with several picked,
+        // into one another; and a layer made pixels by itself.
+        item("merge-layers", "image", selectionSet.length > 1 ? "Merge layers" : "Merge down", mergeDown, hint("merge-down")),
+        item("rasterize", "image", "Rasterize", mergeLayers),
         SEP,
         // Said as what pressing it will do, since a row that says
         // "Lock" over a locked layer is a row that lies.
@@ -24685,10 +25022,22 @@ export function App() {
         // which Deselect lets go of first. What is done with a
         // selection lives where those programs keep it: Fill and
         // Stroke in Edit, the two masks in Layer › Mask, Crop in Image.
-        item("select-all", "selectAll", "All layers", selectAll, hint("select-all")),
-        item("deselect", "check", "Deselect", deselectAll, hint("deselect")),
+        item("select-all", "selectAll", "All layers", selectAll, SELECT_TOOLS.includes(tool as never) ? undefined : hint("select-all")),
+        item(
+          "deselect",
+          "check",
+          "Deselect",
+          () => {
+            if (session?.pick_none()) refresh(session);
+          },
+          hint("deselect"),
+        ),
+        item("deselect-layers", "layers", "Deselect layers", () => {
+          setSelected(null);
+          setMultiSel([]);
+        }),
         item("pick-inverse", "marqueeEllipse", "Inverse", pickInverse, hint("pick-inverse")),
-        item("pick-page", "marquee", "Whole page", pickWholePage),
+        item("pick-page", "marquee", "Whole page", pickWholePage, SELECT_TOOLS.includes(tool as never) ? hint("select-all") : undefined),
         SEP,
         item("pick-subject", "wand", "Subject", pickSubject),
         sub("similar", "layers", "Similar layers", [
@@ -24857,9 +25206,13 @@ export function App() {
   // down under the pointer, so it is rebuilt only when what it shows
   // changes — and the rows call back through a ref, since the menu
   // outlives the render that built it.
+  // (With a block of text picked, Ctrl+B, I and U are its bold, italic and
+  // underline, so the rows that have them otherwise do not claim them.)
   markMenuKeys(
     menus.flatMap((m) => m.entries),
-    chords.menuOf,
+    textPicked.current
+      ? Object.fromEntries(Object.entries(chords.menuOf).filter(([, c]) => !(c in WORD_STYLES && chords.shipped.has(c))))
+      : chords.menuOf,
   );
   markNeedsALayer(
     menus.flatMap((m) => m.entries),
@@ -25109,15 +25462,24 @@ export function App() {
   // gives way, a step at a time, until all of it fits (`data-fit` in
   // styles.css).
   const toolsRef = useRef<HTMLDivElement>(null);
-  const saysSelection = docked && SELECT_TOOLS.includes(tool as never) && antRings.length > 0;
+  const hasRegion = antRings.length > 0;
+  const [textBar, setTextBar] = useState<HTMLElement | null>(null);
+  const [, setTypeSized] = useState(0);
+  const textsOwnBar = (tool === "Move" || tool === "Text") && selectedLayer?.kind === "text";
   useLayoutEffect(() => {
     const bar = toolsRef.current;
-    if (!bar || !saysSelection) return;
+    if (!bar || !docked) return;
     const fit = () => {
       const said = bar.querySelector(".tool-options.docked");
       if (!said) return;
       for (let step = 0; step <= 9; step++) {
         bar.dataset.fit = String(step);
+        bar.dataset.tight = "0";
+        if (said.scrollWidth <= said.clientWidth) return;
+      }
+      // (A brush in a mask says the most, and needs more of it still.)
+      for (let step = 1; step <= 3; step++) {
+        bar.dataset.tight = String(step);
         if (said.scrollWidth <= said.clientWidth) return;
       }
     };
@@ -25127,8 +25489,9 @@ export function App() {
     return () => {
       seen.disconnect();
       delete bar.dataset.fit;
+      delete bar.dataset.tight;
     };
-  }, [saysSelection, tool, hasIcc, proofing, prefs]);
+  }, [docked, hasRegion, tool, hasIcc, proofing, prefs, maskInHand, textsOwnBar, textBar]);
   const wandReachBox = (
             <select
               className="tool-ratio"
@@ -25302,13 +25665,33 @@ export function App() {
               {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
               {painting && selectedMask !== null && !heldByLock(selected) && (
                 <button
-                  className={maskInHand ? "mask-button active" : "mask-button"}
+                  className={`gives-in-mask ${maskInHand ? "mask-button active" : "mask-button"}`}
                   aria-pressed={maskInHand}
                   title="Work in the layer's mask: the brush brings back what it hides, the eraser hides more, and nothing is painted over"
                   onClick={() => setMaskHeld(maskInHand ? null : selected)}
                 >
                   In the mask
                 </button>
+              )}
+              {tool === "Paint" && maskInHand && (
+                <span className="tool-option" role="group" aria-label="The brush in the mask">
+                  <button
+                    className={maskHides ? "mask-button" : "mask-button active"}
+                    aria-pressed={!maskHides}
+                    title="The brush brings back what the mask hides: white, as other editors have it (X changes the two about)"
+                    onClick={() => setMaskHides(false)}
+                  >
+                    Show
+                  </button>
+                  <button
+                    className={maskHides ? "mask-button active" : "mask-button"}
+                    aria-pressed={maskHides}
+                    title="The brush hides: black, as other editors have it (X changes the two about)"
+                    onClick={() => setMaskHides(true)}
+                  >
+                    Hide
+                  </button>
+                </span>
               )}
               {(painting || cloning) && (
                 <>
@@ -25838,7 +26221,42 @@ export function App() {
               <Icon name={TOOL_ICONS[tool]} size={16} />
               {tool}
             </span>
-            {hasOptions ? toolOptions : <span className="tool-about">{macWords(TOOL_ABOUT[tool])}</span>}
+            {/* (Always there, the panel's to fill: a holder that came and went
+                was taken away with what the panel had put in it.) */}
+            <span key="texts" className="text-looks text-bar" hidden={!textsOwnBar || hasOptions} ref={setTextBar} />
+            {hasOptions ? (
+              toolOptions
+            ) : textsOwnBar ? null : tool === "Text" ? (
+              <span className="text-bar">
+                <select
+                  value={fontNames.includes(prefs.textFont) ? prefs.textFont : fontNames[0]}
+                  onChange={(e) => setPrefs({ textFont: e.target.value })}
+                  title="The font the next text is set in"
+                  aria-label="Font of new text"
+                >
+                  {fontNames.map((f) => (
+                    <option key={f}>{f}</option>
+                  ))}
+                </select>
+                <NumberField
+                  className="tool-number"
+                  min={units === "px" ? 8 : (8 * 72) / typedAt}
+                  max={units === "px" ? 1000 : (1000 * 72) / typedAt}
+                  value={Math.round(newTypeSize() * (units === "px" ? 1 : 72 / typedAt) * 10) / 10}
+                  onValue={(v) => {
+                    if (session) typeSizes.current.set(session, units === "px" ? v : (v * typedAt) / 72);
+                    setTypeSized((n) => n + 1);
+                  }}
+                  title="The size the next text is set in"
+                  aria-label="Size of new text"
+                  data-own-undo=""
+                />
+                <span className="tool-unit">{units === "px" ? "px" : "pt"}</span>
+                <span className="tool-about">{macWords(TOOL_ABOUT[tool])}</span>
+              </span>
+            ) : (
+              <span className="tool-about">{macWords(TOOL_ABOUT[tool])}</span>
+            )}
           </div>
         )}
         {/* What is picked out of the page. These were on the Select
@@ -26292,6 +26710,38 @@ export function App() {
                 onClick={() => setVisibleAll(!selectedLayer?.visible)}
               >
                 {selectedLayer?.visible ? "Hide" : "Show"}
+              </MenuItem>
+              <hr />
+              {/* What a hand from Photoshop looks for here: the clip, the
+                  mask, and the layer made pixels or words made shapes. */}
+              {clipRows().primary && (
+                <MenuItem icon="clip" onClick={clipSelection} hint={hint("clip")}>
+                  {clipRows().primary!.clipped ? "Unclip from layer below" : "Clip to layer below"}
+                </MenuItem>
+              )}
+              {selectionSet.length === 1 && antRings.length > 0 && (
+                <MenuItem icon="mask" onClick={() => maskFromSelection(false)}>
+                  Mask from selection
+                </MenuItem>
+              )}
+              {selectionSet.length === 1 && selectedMask !== null && !selectedLayer?.locked && (
+                <MenuItem icon="trash" onClick={() => run({ SetMask: { id: selected!, mask: null } })}>
+                  Delete mask
+                </MenuItem>
+              )}
+              {selectionSet.length === 1 && selectedLayer?.kind === "text" && (
+                <MenuItem icon="text" onClick={textToShapes}>
+                  Text to shapes
+                </MenuItem>
+              )}
+              <MenuItem icon="image" onClick={mergeDown} hint={hint("merge-down")}>
+                {selectionSet.length > 1 ? "Merge layers" : "Merge down"}
+              </MenuItem>
+              <MenuItem icon="copy" onClick={copyStyle} hint={hint("copy-style")}>
+                Copy style
+              </MenuItem>
+              <MenuItem icon="paste" onClick={pasteStyle} hint={hint("paste-style")}>
+                Paste style
               </MenuItem>
               <hr />
               {/* Where Layer › Group would act: offered with layers in two
@@ -26817,7 +27267,13 @@ export function App() {
                           : "tool"
                       }
                       aria-pressed={SELECT_TOOLS.includes(tool as never) && shown(tool)}
+                      {...slotHold(shownSelects.length > 1, () => {
+                        setShapesOpen(false);
+                        setMoreOpen(false);
+                        setSelectsOpen(true);
+                      })}
                       onClick={() => {
+                        if (slotHeld.current) return;
                         setTool(selectSlot);
                         setPenPoints([]);
                       }}
@@ -26878,7 +27334,13 @@ export function App() {
                           : "tool"
                       }
                       aria-pressed={SHAPE_TOOLS.includes(tool as never) && shown(tool)}
+                      {...slotHold(shownShapes.length > 1, () => {
+                        setSelectsOpen(false);
+                        setMoreOpen(false);
+                        setShapesOpen(true);
+                      })}
                       onClick={() => {
+                        if (slotHeld.current) return;
                         setTool(shapeSlot);
                         setPenPoints([]);
                       }}
@@ -26932,7 +27394,8 @@ export function App() {
                       setTool(t);
                       if (t !== "Pen") setPenPoints([]);
                     }}
-                    title={toolTitle(t)}
+                    onDoubleClick={t === "Hand" ? fitView : t === "Zoom" ? () => zoomTo(1) : undefined}
+                    title={t === "Hand" ? `${toolTitle(t)}; double-click to fit the page` : t === "Zoom" ? `${toolTitle(t)}; double-click for 100%` : toolTitle(t)}
                     aria-label={t}
                   >
                     <Icon name={TOOL_ICONS[t]} size={20} />
@@ -27164,18 +27627,28 @@ export function App() {
               </button>
             </>
           )}
-          <input
-            ref={fillWell}
-            type="color"
-            value={fill}
-            onChange={(e) => {
-              setFill(e.target.value);
-              setInkFrom(null);
-            }}
-            title="Fill colour"
-            aria-label="Fill colour"
-            className="fill-swatch"
-          />
+          <div className="inks" role="group" aria-label="Colours">
+            <input
+              ref={fillWell}
+              type="color"
+              value={fill}
+              onChange={(e) => {
+                setFill(e.target.value);
+                setInkFrom(null);
+              }}
+              title="Fill colour: what is drawn and painted next"
+              aria-label="Fill colour"
+              className="fill-swatch"
+            />
+            <input
+              type="color"
+              value={backInk.hex}
+              onChange={(e) => setBackInk({ hex: e.target.value, from: null })}
+              title={macWords("The colour behind: X changes the two about, D puts them back to black and white, Ctrl+Backspace fills with this one")}
+              aria-label="Background colour"
+              className="back-swatch"
+            />
+          </div>
           {/* The document's own colours, kept by name and saved with it:
               a page's palette is chosen once and reached for, rather than
               typed again every time. Clicking one draws with it — and
@@ -28104,6 +28577,7 @@ export function App() {
               const mirrored =
                 !breaksElsewhere &&
                 spec.along == null &&
+                !(spec.hyphens && spec.width > 0) &&
                 !((spec.paragraph_spacing ?? 0) > 0) &&
                 (spec.list ?? "None") === "None" &&
                 !(spec.runs ?? []).some((r) => r.list != null && r.list !== "None") &&
@@ -28713,8 +29187,52 @@ export function App() {
                     mid[0] - (down[0] / len) * 26,
                     mid[1] - (down[1] / len) * 26,
                   ];
+                  // Just outside a corner turns it too, where every other
+                  // editor has it; not round something small, whose
+                  // neighbours are as near as that.
+                  const across = Math.hypot(tr[0] - tl[0], tr[1] - tl[1]);
+                  const middle = [(selQuad[0][0] + selQuad[2][0]) / 2, (selQuad[0][1] + selQuad[2][1]) / 2];
                   return (
                     <>
+                      {Math.min(len, across) > 70 &&
+                        selQuad.map((c, i) => {
+                          const out = Math.hypot(c[0] - middle[0], c[1] - middle[1]) || 1;
+                          return (
+                            <div
+                              key={`turn-${i}`}
+                              className="turn-corner"
+                              data-handle="turn"
+                              style={{ left: c[0] + ((c[0] - middle[0]) / out) * 17, top: c[1] + ((c[1] - middle[1]) / out) * 17 }}
+                              onPointerDown={(e) => {
+                                // What lies there is pressed, as if this
+                                // were not: the canvas takes the pointer.
+                                if (notToTurn(e)) {
+                                  canvasRef.current?.dispatchEvent(new PointerEvent("pointerdown", e.nativeEvent));
+                                  return;
+                                }
+                                cornerPress.current = [e.clientX, e.clientY];
+                                onRotatePointerDown(e);
+                              }}
+                              onPointerMove={(e) => {
+                                const from = cornerPress.current;
+                                if (!from) e.currentTarget.style.cursor = notToTurn(e) ? "default" : "";
+                                if (!from || Math.hypot(e.clientX - from[0], e.clientY - from[1]) < 3) return;
+                                from[0] = Infinity;
+                                onRotatePointerMove(e);
+                              }}
+                              onPointerUp={() => {
+                                // Pressed and let go, it is a press on the
+                                // bare page.
+                                if (cornerPress.current && cornerPress.current[0] !== Infinity) {
+                                  setSelected(null);
+                                  setMultiSel([]);
+                                }
+                                cornerPress.current = null;
+                                onRotatePointerUp();
+                              }}
+                            />
+                          );
+                        })}
                       <svg className="sel-outline" aria-hidden="true">
                         <line
                           x1={mid[0]}
@@ -29316,6 +29834,18 @@ export function App() {
                 <Icon name="clip" size={16} />
               </button>
               <button
+                onClick={brushMask}
+                disabled={selected === null}
+                title={
+                  antRings.length > 0
+                    ? "Add mask: of what is picked out of the page"
+                    : "Add mask: paint in it to hide parts of the layer, and X to bring them back"
+                }
+                aria-label="Add mask"
+              >
+                <Icon name="mask" size={16} />
+              </button>
+              <button
                 onClick={instanceSelected}
                 disabled={selected === null}
                 title="Duplicate linked: a copy that follows this layer"
@@ -29572,6 +30102,22 @@ export function App() {
                 }}
                 onClick={(e) => {
                   if (Date.now() - layerDragDone.current < 300) return;
+                  // Alt on the line between two rows clips the upper to the
+                  // lower, or lets it go: Photoshop's and Affinity's.
+                  if (e.altKey && !e.ctrlKey && !e.metaKey && !e.shiftKey) {
+                    const r = e.currentTarget.getBoundingClientRect();
+                    const near = Math.max(6, r.height / 5);
+                    const upper =
+                      r.bottom - e.clientY < near
+                        ? l
+                        : e.clientY - r.top < near
+                          ? layers.find((o) => o.parent === l.parent && o.index === l.index + 1)
+                          : undefined;
+                    if (upper && upper.index > 0) {
+                      run({ SetClipped: { id: upper.id, clipped: !upper.clipped } });
+                      return;
+                    }
+                  }
                   // (The Shift a touch screen holds down adds one at a time still.)
                   if (e.shiftKey && !e.ctrlKey && !e.metaKey && !coarse) {
                     pickRowsTo(l.id);
@@ -29691,7 +30237,11 @@ export function App() {
                     small picture of it on its own. An adjustment or a
                     filter is a change to what is under it and has none,
                     so those keep the glyph that says which they are. */}
-                <span className="layer-kind-icon" title={l.kind}>
+                <span
+                  className="layer-kind-icon"
+                  title={macWords(`${l.kind}: Ctrl-click to pick its shape out of the page`)}
+                  onClick={(e) => loadOutline(e, l.id as NodeId, false)}
+                >
                   {thumbs[l.id] ? (
                     <img className="layer-thumb" src={thumbs[l.id]} alt="" draggable={false} />
                   ) : (
@@ -29748,7 +30298,9 @@ export function App() {
                         ? "This layer's mask, in hand: the brush brings back what it hides, the eraser hides more. Click the layer's name to have the layer again."
                         : "What this layer's mask lets through: click to work on it with the brush, the eraser and its handles"
                     }
-                    onClick={() => setMaskHeld(l.id as NodeId)}
+                    onClick={(e) => {
+                      if (!loadOutline(e, l.id as NodeId, true)) setMaskHeld(l.id as NodeId);
+                    }}
                   >
                     {maskThumbs[l.id] ? (
                       <img
@@ -30098,14 +30650,17 @@ export function App() {
                   <label key="angle" className="geo-r">
                     R
                     <ShownField
-                      type="number"
-                      step="0.1"
+                      type="text"
+                      inputMode="decimal"
                       // Shown, not keyed by its value: keyed so, an undo
                       // swapped the box out from under the focus, and the
                       // next Backspace deleted the layer.
                       key="r"
                       shown={Math.round(selAngle() * 10) / 10}
-                      onKeyDown={fieldKeys}
+                      onKeyDown={(e) => {
+                        degreesStep(e);
+                        fieldKeys(e);
+                      }}
                       // A number typed as it is shown is still typed: at
                       // 0.04 the box says 0, and 0 left it leaning.
                       onInput={(e: React.FormEvent<HTMLInputElement>) => {
@@ -30116,8 +30671,9 @@ export function App() {
                         if (asGiven(el) && el.dataset.typed !== "1") return;
                         delete el.dataset.typed;
                         const text = el.value;
-                        const v = Number(text);
-                        if (text.trim() !== "" && Number.isFinite(v)) setAngle(v);
+                        const v = readDegrees(text);
+                        if (v !== null) setAngle(v);
+                        else if (text.trim() !== "") alert(notDegrees(text));
                         // Held to what it can be, or refused: the field
                         // says what the layer now is.
                         requestAnimationFrame(() => {
@@ -30134,14 +30690,17 @@ export function App() {
                   <label key="skew" className="geo-sk">
                     Sk
                     <ShownField
-                      type="number"
-                      step="0.1"
+                      type="text"
+                      inputMode="decimal"
                       // Shown, not keyed by its value: keyed so, an undo
                       // swapped the box out from under the focus, and the
                       // next Backspace deleted the layer.
                       key="k"
                       shown={Math.round(selSkew() * 10) / 10}
-                      onKeyDown={fieldKeys}
+                      onKeyDown={(e) => {
+                        degreesStep(e);
+                        fieldKeys(e);
+                      }}
                       // A number typed as it is shown is still typed: at
                       // 0.04 the box says 0, and 0 left it leaning.
                       onInput={(e: React.FormEvent<HTMLInputElement>) => {
@@ -30152,8 +30711,9 @@ export function App() {
                         if (asGiven(el) && el.dataset.typed !== "1") return;
                         delete el.dataset.typed;
                         const text = el.value;
-                        const v = Number(text);
-                        if (text.trim() !== "" && Number.isFinite(v)) setSkew(v);
+                        const v = readDegrees(text);
+                        if (v !== null) setSkew(v);
+                        else if (text.trim() !== "") alert(notDegrees(text));
                         // Held to what it can be, or refused: the field
                         // says what the layer now is.
                         requestAnimationFrame(() => {
@@ -30375,6 +30935,7 @@ export function App() {
                     .map((l) => ({ id: l.id, name: l.name }))}
                   lacking={session && selectedLayer.kind === "text" ? ofText("lacking", () => session.letters_missing(selectedLayer.id), true) : ""}
                   onAddFont={askFonts}
+                  bar={textsOwnBar ? textBar : null}
                   onFont={(font) => setPrefs({ textFont: font })}
                   onTypeSize={(em) => session && typeSizes.current.set(session, em)}
                   units={units}
@@ -30582,6 +31143,13 @@ export function App() {
               <h3 className="props-head">Mask</h3>
               {selectedMask === null ? (
                 <div className="row mask-row">
+                  <button
+                    className="mask-button"
+                    onClick={brushMask}
+                    title="A mask that shows all of the layer, to paint out of with the brush"
+                  >
+                    Brush mask
+                  </button>
                   <button
                     className="mask-button"
                     onClick={() => addMask("ellipse")}
@@ -30903,29 +31471,28 @@ const keyHelp = (
     return chord === "shift+/" ? "?" : chordLabel(chord);
   };
   const cs = (...ids: CommandId[]) => ids.map(c).join(", ");
-  // A family's second member is its key and then Shift+the key: from
-  // any other tool, Shift+A is not the Knife (it is Node), so "Shift+A"
-  // alone sent a person to the wrong tool.
-  const shifted = (t: Tool) => (hint[t] ? `${hint[t]}, then Shift+${hint[t]}` : "(no key)");
   return [
     [
       "Tools",
       [
         [k("Move"), "Move"],
-        [k("Select"), "Select a region; with shift, the region tools in turn"],
+        [k("Select"), "Select a region; with shift, the tools that share its key in turn"],
+        [k("Lasso"), "Lasso"],
+        [k("Wand"), "Wand"],
         [k("Frame"), "Frame (an artboard: a page within the page)"],
-        [`${k("Rect")}, ${k("Ellipse")}`, "Rectangle, ellipse"],
-        [`${k("Line")}, ${k("Polygon")}, ${k("Star")}`, "Line, polygon, star"],
+        ...(["Rect", "Ellipse", "Line", "Polygon", "Star"] as const).map((t): [string, string] => [k(t), t === "Rect" ? "Rectangle" : t]),
         [k("Shape"), "Shape — one of the library's: a triangle, an arrow, a callout, a heart"],
-        [`${k("Pen")}, ${k("Brush")}`, "Pen, brush"],
+        [k("Pen"), "Pen"],
+        [k("Brush"), "Brush (one that draws a path)"],
         [k("Node"), "Node — press a shape to take hold of its anchors, its outline to add one, alt-press an anchor to take it off, alt-press the outline to cut it there"],
-        [shifted("Node"), "Knife — drag a line across shapes to cut them in two; only the picked ones when any are; shift holds the angle"],
+        [k("Knife"), "Knife — drag a line across shapes to cut them in two; only the picked ones when any are; shift holds the angle"],
         [k("Paint"), "Paint (a brush that lays pixels)"],
-        [shifted("Paint"), "Eraser — on a paint layer, rubs out its paint; on any other, takes a piece out of it (and the brush puts it back)"],
+        [k("Eraser"), "Eraser — on a paint layer, rubs out its paint; on any other, takes a piece out of it (and the brush puts it back)"],
         [k("Clone"), "Clone (paint with what is already there, as it is)"],
-        [shifted("Clone"), "Heal — the same, laid down in the colour of the place it lands"],
+        [k("Heal"), "Heal — the same, laid down in the colour of the place it lands"],
         ["Alt-click (clone, heal)", "Set the place to clone from"],
-        ["[  ]", "Thinner, thicker brush"],
+        ["[  ]", "Thinner, thicker brush; with shift, a softer or a harder one"],
+        ["X, D", "The colour in hand and the one behind it changed about; back to black and white. In a mask, the brush hides or shows"],
         ["1 to 9, 0", "With a brush in hand, its opacity: 10 to 90%, and all of it. With Move, the picked layers’: 4 and 5 together are 45%"],
         ["Enter", "On a picked block of text, into its words"],
         ["Alt-click (Paint)", "Take the colour under the brush"],
@@ -30934,7 +31501,7 @@ const keyHelp = (
         [k("Crop"), "Crop — drag a frame, adjust it, Enter or double-click to take it"],
         [k("Eyedropper"), "Eyedropper — take the colour under the cursor"],
         [k("Gradient"), "Gradient — drag across a shape; alt for a radial one, shift holds the angle"],
-        [shifted("Gradient"), "Fill — give the layer under a press the ink in hand; alt for its stroke; a press on nothing fills what is picked out"],
+        [k("Fill"), "Fill — give the layer under a press the ink in hand; alt for its stroke; a press on nothing fills what is picked out"],
         [k("Hand"), "Hand — drag the view about"],
         [k("Zoom"), "Zoom — click to look nearer, drag a box to fill the window with it, alt-click to step back"],
       ],
@@ -30945,8 +31512,10 @@ const keyHelp = (
       ["Drag on bare canvas", "A band picks everything it touches"],
       ["Shift-drag a band", "Adds to what is picked"],
       ["Shift-click a layer", "Adds it to the selection, or takes it out"],
-      ["Drag down the eyes", "Hides or shows each layer passed over"],
       ["Ctrl-click a row", "The same, in the layer panel"],
+      ["Drag down the eyes", "Hides or shows each layer passed over"],
+      ["Ctrl-click a layer’s picture, or its mask’s", "Pick its shape out of the page; with shift added, with alt taken away"],
+      ["Alt-[, Alt-]", "Pick the layer below, above"],
       ["Shift-click a row", "Every layer from the picked one to it"],
       ["Double-click a group", "Go into it: the layers in it are picked one by one"],
       ["Ctrl-click a layer in a group", "Pick that layer rather than the group"],
@@ -30974,14 +31543,17 @@ const keyHelp = (
           ? "Nudge a pixel; shift for ten. With nothing picked, move the view"
           : `Nudge ${nudge[0]} px; shift for ${nudge[1]}. With nothing picked, move the view`,
       ],
-      ["Drag a layer row", "Reorder, or drop into a group"],
+      ["Drag a layer row", "Reorder, or drop into a group; with alt, a copy of it"],
+      ["Alt-arrow keys", "Leave the original and nudge a copy"],
+      ["Alt-click between two rows", "Clip the upper layer to the lower one, or let it go"],
       ["F2", "Rename the picked layer"],
     ],
   ],
   [
     "The view",
     [
-      ["Wheel", "Zoom about the cursor"],
+      ["Wheel", "Zoom about the cursor (Preferences › General has it scroll instead)"],
+      ["Two fingers on a trackpad", "Move about the page; a pinch, or Alt held, zooms"],
       ["Space-drag, middle-drag", "Pan"],
       ["Drag out of a ruler", "Place a guide; with the Move tool, drag it again or back to remove it"],
       [cs("zoom-in", "zoom-out"), "Zoom in, out"],
@@ -31000,7 +31572,8 @@ const keyHelp = (
       [c("duplicate"), "Duplicate"],
       [cs("group", "ungroup"), "Group, ungroup"],
       [c("save"), "Save"],
-      [c("export"), "Export a PNG"],
+      [c("export"), "Quick export as PNG"],
+      [c("merge-down"), "Merge down, or the picked layers together"],
       [c("export-window"), "Export window — any format, any size"],
       [c("print"), "Print the page"],
       [c("preferences"), "Preferences"],
@@ -31011,12 +31584,8 @@ const keyHelp = (
       ["Double-click a path", "Put an anchor on its outline"],
       ["Alt-click an anchor", "Take it off"],
       [c("select-all"), "Select all — the page with a marquee in hand, else every layer"],
-      // The Select tool's key as it is bound, not as it shipped.
-      hint.Select
-        ? [hint.Select.toUpperCase(), `Pick a region out of the page (shift+${hint.Select.toUpperCase()} for the ellipse, the lasso and the wand)`]
-        : ["(no key)", "Pick a region out of the page (the Select tool)"],
       ["Shift-drag", "Add to what is picked out; alt-drag takes from it"],
-      [c("deselect"), "Deselect — the selection first, then the layers"],
+      [c("deselect"), "Deselect — let go of what is picked out of the page; the layers stay picked"],
       [c("pick-inverse"), "Inverse — select everything the selection leaves out"],
       [
         "Click a kept region",
@@ -31033,6 +31602,7 @@ const keyHelp = (
       ["Alt-click a swatch", "Take that colour out of the palette"],
       ["Delete on a chip", "Forget it — a colour, style, comp, brush, region or setup (F2 renames a comp)"],
       ["Delete", "Delete the picked layers; with a region picked out, hide it on the layer"],
+      ["Alt-Backspace, Ctrl-Backspace", "Fill what is picked with the colour in hand, or the one behind it"],
       // The ways in for a person with no mouse.
       ["F10", "The menu bar; the arrows walk it, Enter chooses, Escape leaves"],
       ["Shift+F10 or the menu key", "The menu for what is picked, or for the focused row"],
@@ -35105,6 +35675,8 @@ interface KindPropsProps {
   /** The letters of a text layer its fonts do not have. */
   lacking?: string;
   onAddFont?: () => void;
+  /** Where in the bar over the page a text's own controls go. */
+  bar?: HTMLElement | null;
   /** A face was chosen, which the next block of text is set in too. */
   onFont?: (name: string) => void;
   /** The size text was last given, as the em, for the next to begin at. */
@@ -35173,6 +35745,7 @@ function KindProps({
   units,
   lacking,
   onAddFont,
+  bar,
   onFont,
   onTypeSize,
   onAutoLevels,
@@ -36085,10 +36658,140 @@ function KindProps({
      * press makes them all so, before it can take it off them. */
     const someNot = (key: "bold" | "italic" | "underline" | "strike"): boolean =>
       !!t[key] && !selection() && varies({ Text: { ...t, [key]: false } }, kind);
+    const fontList = (label: string) => {
+            const otherFont: NodeKind = { Text: inFont(t, null, fonts.find((f) => f !== (t.font || fonts[0])) ?? "", emShare) };
+            const mixed = !selection() && varies(otherFont, kind);
+            return (
+          <select
+            id={label === "Font" ? "text-font" : undefined}
+            // The picked words' where some are, as Size and Bold have it:
+            // it was the one of them that took the whole block.
+            value={mixed ? "" : pickedFont()}
+            onChange={(e) => {
+              // The face it is shown in already (an unnamed block is in
+              // the first): naming it changes nothing to see.
+              if (e.target.value === ADD_FONT) {
+                onAddFont?.();
+                return;
+              }
+              if (pickedFont() === e.target.value) {
+                if (mixed) onEdit(kind, false, otherFont);
+                return;
+              }
+              onFont?.(e.target.value);
+              onEdit({ Text: inFont(t, selection(), e.target.value, emShare) }, false);
+            }}
+            aria-label={label}
+          >
+            {(mixed || pickedFont() === "") && (
+              <option value="" disabled>
+                Several fonts
+              </option>
+            )}
+            {/* A face the block names and this machine does not have is
+                listed as what it is: the box showed the face it falls back
+                to, and choosing that face changed nothing. */}
+            {[...new Set([t.font, pickedFont()])]
+              .filter((n) => n && !fonts.includes(n))
+              .map((n) => (
+                <option key={n} value={n}>
+                  {n} (missing)
+                </option>
+              ))}
+            {fonts.map((n) => (
+              <option key={n} value={n}>
+                {n}
+              </option>
+            ))}
+            {/* Last, where a list of five faces ended with no word that
+                there could be others. */}
+            {onAddFont && <option value={ADD_FONT}>{canListFonts() ? "More, on this computer…" : "Add a font…"}</option>}
+          </select>
+            );
+    };
+    /** The same in the bar over the page, where a hand from another editor
+     * looks for them first. A press there is a press on the panel's own. */
+    const inBar = () => {
+      const range = selection();
+      const size = range ? (rangeSays(t.text, t.runs ?? [], range[0], range[1], "size", t.size) ?? t.size) : t.size;
+      const share = emShare(range ? pickedFont() : t.font, isOn("bold"), isOn("italic"));
+      const per = units === "px" ? 1 : 72 / typedAt;
+      const press = (label: string) => () =>
+        document.querySelector<HTMLButtonElement>(`.layer-props button[aria-label="${label}"]`)?.click();
+      const now = alignSays(t, t.along ? null : range);
+      return (
+        <>
+          {fontList("Font of the text")}
+          <NumberField
+            className="tool-number"
+            min={8 * per}
+            max={1000 * per}
+            value={Math.round(size * share * per * 10) / 10}
+            onValue={(v) => {
+              onTypeSize?.(v / per);
+              onEdit(range ? styled({ size: v / per / share }) : { Text: sizeBlock(t, v / per / share) }, true);
+            }}
+            onBlur={onGestureEnd}
+            title="Size"
+            aria-label="Size of the text"
+          />
+          <span className="tool-unit">{units === "px" ? "px" : "pt"}</span>
+          <span className="bar-marks">
+            {(
+              [
+                ["Bold", "bold", <strong key="b">B</strong>],
+                ["Italic", "italic", <em key="i">I</em>],
+                ["Underline", "underline", <u key="u">U</u>],
+              ] as const
+            ).map(([label, key, glyph]) => (
+              <button
+                key={key}
+                className={isOn(key) && !someNot(key) ? "mask-button active" : "mask-button"}
+                aria-pressed={someNot(key) ? "mixed" : isOn(key)}
+                title={label}
+                aria-label={`${label} text`}
+                onClick={press(label)}
+              >
+                {glyph}
+              </button>
+            ))}
+          </span>
+          <span className="bar-marks">
+            {(
+              [
+                ["Left", "alignLeft", "Align text left", "To the left"],
+                ["Center", "alignCenterH", "Centre text", "In the middle"],
+                ["Right", "alignRight", "Align text right", "To the right"],
+              ] as const
+            ).map(([mode, icon, label, said]) => (
+              <button
+                key={mode}
+                className={now === mode ? "mask-button active" : "mask-button"}
+                aria-pressed={now === mode}
+                title={label}
+                aria-label={said}
+                onClick={press(label)}
+              >
+                <Icon name={icon} size={15} />
+              </button>
+            ))}
+          </span>
+          <input
+            type="color"
+            value={colorToHex(pickedFill()).slice(0, 7)}
+            onChange={(e) => onEdit(styled({ fill: alphaKept(inkOf(e.target.value), pickedFill()) }), true)}
+            onBlur={onGestureEnd}
+            title="Colour"
+            aria-label="Colour of the text"
+          />
+        </>
+      );
+    };
     return (
       // (What styles the words: a box being typed in is held open for these,
       // see `inLooks`.)
       <div className="text-looks">
+        {bar && createPortal(inBar(), bar)}
         <label>
           Text
           <textarea
@@ -36461,57 +37164,7 @@ function KindProps({
               </button>
             );
           })}
-          {(() => {
-            const otherFont: NodeKind = { Text: inFont(t, null, fonts.find((f) => f !== (t.font || fonts[0])) ?? "", emShare) };
-            const mixed = !selection() && varies(otherFont, kind);
-            return (
-          <select
-            id="text-font"
-            // The picked words' where some are, as Size and Bold have it:
-            // it was the one of them that took the whole block.
-            value={mixed ? "" : pickedFont()}
-            onChange={(e) => {
-              // The face it is shown in already (an unnamed block is in
-              // the first): naming it changes nothing to see.
-              if (e.target.value === ADD_FONT) {
-                onAddFont?.();
-                return;
-              }
-              if (pickedFont() === e.target.value) {
-                if (mixed) onEdit(kind, false, otherFont);
-                return;
-              }
-              onFont?.(e.target.value);
-              onEdit({ Text: inFont(t, selection(), e.target.value, emShare) }, false);
-            }}
-            aria-label="Font"
-          >
-            {(mixed || pickedFont() === "") && (
-              <option value="" disabled>
-                Several fonts
-              </option>
-            )}
-            {/* A face the block names and this machine does not have is
-                listed as what it is: the box showed the face it falls back
-                to, and choosing that face changed nothing. */}
-            {[...new Set([t.font, pickedFont()])]
-              .filter((n) => n && !fonts.includes(n))
-              .map((n) => (
-                <option key={n} value={n}>
-                  {n} (missing)
-                </option>
-              ))}
-            {fonts.map((n) => (
-              <option key={n} value={n}>
-                {n}
-              </option>
-            ))}
-            {/* Last, where a list of five faces ended with no word that
-                there could be others. */}
-            {onAddFont && <option value={ADD_FONT}>{canListFonts() ? "More, on this computer…" : "Add a font…"}</option>}
-          </select>
-            );
-          })()}
+          {fontList("Font")}
         </div>
         {lacking && (
           <p className="modal-aside font-lacks" role="status">
@@ -36574,6 +37227,30 @@ function KindProps({
           // As W beside it says it: 61 typed on a page in millimetres was
           // sixty-one pixels, a column a word wide.
           units === "px" ? undefined : { unit: ` ${units}`, per: perPixel(units, typedAt) },
+        )}
+        {/* Words broken at a line's end, in the language they are in. */}
+        {!t.along && (
+          <label className="row">
+            Hyphens
+            <select
+              disabled={!(t.width > 0) && !t.hyphens}
+              title={
+                t.width > 0
+                  ? "Break long words at the end of a line, by the rules of their language"
+                  : "For text with a width: set its Wrap width first"
+              }
+              value={t.hyphens ?? ""}
+              onChange={(e) => onEdit({ Text: { ...t, hyphens: e.target.value } }, false)}
+              aria-label="Hyphens"
+            >
+              <option value="">Off</option>
+              {hyphenLanguages().map(([code, name]) => (
+                <option key={code} value={code}>
+                  {name}
+                </option>
+              ))}
+            </select>
+          </label>
         )}
         <label className="row">
           Colour

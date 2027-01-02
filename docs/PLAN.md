@@ -887,6 +887,17 @@ without reading anything else.*
      Help in the title bar with the document's name, the tool's options in
      one place under them, and on Windows and Linux one bar where there
      were three.
+     The two-hundred-and-eighth and ninth, windows, speed and memory: a healed
+     photograph merges into a picture of its own size, whatever that is, a
+     window's main button can be read under the pointer, and messages say
+     what the menus say.
+     The two-hundred-and-first to seventh, for a hand from Photoshop or
+     Affinity: the tools have Photoshop's letters (the earlier ones a choice
+     in Preferences › Tools), a colour behind the one in hand, Ctrl+E that
+     merges down, a mask brushed in at a press, and a text's font and size
+     in the bar; Select and Mask hands back what it showed; words break
+     with a hyphen; an edit under a stack of filters leaves no specks; and
+     a faded layer with a blend is in a PDF as the page has it.
      The two-hundredth, a recheck of the nine before and five whole jobs: a
      region copied, cut, deleted, carried or nudged just after healing is
      the photograph's, its heal with it, and half a drawing in lines meets
@@ -13370,8 +13381,7 @@ without reading anything else.*
   export setup does not keep sharpening, the watermark or camera data;
   an SVG export says its size in pixels, not inches; the properties
   sliders make a history step for each press of an arrow, as a nudge
-  does; the wheel only zooms, and a trackpad's two-finger scroll does
-  not pan; Opacity with layers of different opacity picked shows the
+  does; Opacity with layers of different opacity picked shows the
   first one's; comps, regions, export setups and Blend shapes' count
   are named in the browser's own prompt.
   **A thirty-ninth audit (November 2026).** Its check of round 38: the
@@ -13956,6 +13966,75 @@ without reading anything else.*
   options stay in one place beside undo, where they were a strip over the
   canvas that came and went; the selection's buttons come with a tool that
   picks. Left: the shell's bar has been run on Linux and not on Windows.
+
+  **Two hundred and eight and nine (January 2027): windows, settings,
+  messages, speed and memory.** Every menu row was pressed in five states and
+  every window opened, answered and let go of. A photograph with a heal or a
+  clone on it was merged into a picture larger on every side by how far the
+  heal reads (900 wide came to 1556), and one of 24 megapixels was refused:
+  only what a layer draws is counted (`spread_inside`), and a stroke run past
+  the photograph it is clipped to is not. A window's main button lost its
+  colour under the pointer and its words with it. Export many photographs
+  answers Enter; Paste in place is listed once among the keys; a tool's own
+  key is still its after the letters are changed and changed back; messages
+  and the history say what the menus say (Contract, Rotate, Join paths). Ten
+  photographs of 24 megapixels opened one after another level off at 650 MB;
+  with six adjustments on one, a slider's step is about a tenth of a second.
+  Left: a PNG or a JPEG of 24 megapixels takes four and a half seconds, in
+  which the page does not answer; the rows that would do nothing on an empty
+  page (Rasterize, Deselect) are not greyed.
+
+  **Two hundred and one to seven (January 2027): the new menus, a first day
+  coming from Photoshop or Affinity, long editing by chance, shapes, text,
+  photographs and every export.**
+  Two testers worked by habit and wrote down where the habit failed. The
+  tools' letters are Photoshop's (`KEY_SETS` in `app/src/tools.ts`: V M L W
+  U P A B E S J G T C I H Z, Shift and the letter for the family), and
+  Preferences › Tools › Tool letters keeps the editor's own first ones.
+  There is a second colour at the rail's foot: X changes the two about, D
+  makes them black and white, Alt+Backspace fills with the one and
+  Ctrl+Backspace with the other; with a mask in hand the two are Show and
+  Hide. Add mask makes a mask and takes it in hand with the brush
+  (`brushMask`), what is picked out of the page its shape. Ctrl+E merges
+  down (quick export is Ctrl+Alt+Shift+S), Ctrl+Shift+U is Black and white,
+  Ctrl+Alt+I the page's size. Ctrl+D lets go of the region and leaves the
+  layers picked. Ctrl and a press on a layer's picture picks out its shape,
+  Alt and a press between two rows clips, Alt and a drag drops a copy, Alt
+  and the arrows nudge one, Alt and a bracket picks the layer under or over.
+  Just outside a picked layer's corner turns it. A slot of several tools
+  opens when held. Two fingers on a trackpad move the page and a mouse's
+  wheel zooms (`prefs.wheel`). A text's font, size, weight and side stand in
+  the bar. Words break with a hyphen in thirty-three languages (`Hyphens`,
+  `core/render/src/hyphens.rs`), on the page and in every export.
+  Select and Mask's button was cut off the bar; what OK handed back was not
+  quite what the window showed after the edge brush; the mask it gives goes
+  on past the photograph, or a turned one's border came out in steps; hair
+  is looked for over a fiftieth of the photograph, not a hundred-and-
+  fiftieth; and its sliders are in its undo with its strokes. A robot made
+  some three thousand edits by chance, each undone, redone, saved and opened
+  again: nothing was lost, and an edit under several filters left a speck
+  here and there, as each region was drawn with the window somewhere else on
+  the scratch surface and a motion blur's half pixels went either way; both
+  stand still now (`margin` in core/engine, `whole_off` in core/render).
+  The place outside a corner that turns a layer held presses meant for the
+  one lying there; they go to it. Merge down refused a Multiply or a Screen
+  over a plain layer; it makes the one picture, and says where that changes
+  the page (`merge_moved`), and an undo picks the one layer that was picked.
+  Show, Hide, bold and the sides look pressed when they are; the two colours
+  stay in sight when the rail scrolls; a mask's brush fits the bar down to
+  900; the angle takes a sum; a letter after choosing from a list is a
+  tool's. Sixty-four documents made by chance were exported every way: a
+  layer faded or masked with a blend other than Normal was written in a PDF
+  at its plain fade, which a reader mixes as shown, and half a Multiply
+  black over white was 127 for the page's 188. The fade of a blend is now
+  the fade to what the blend comes to (`Below::blended`), and a half-clear
+  layer's own outline counts as what is under it (`with_effects`).
+  Left: in a PDF one share still serves three colours, so a half-clear blue
+  over its own red outline is some thirty-five levels off, and a group's
+  outline is not counted under a half-clear layer in it; a locked layer can
+  be clipped; a median over two pinches and two ripples may still tip one pixel
+  after an edit, until the page is drawn afresh; Ctrl+A picks every layer,
+  where Photoshop picks the whole page (with a picking tool it does).
 
   **A two-hundredth audit (January 2027): the nine before again, and five
   whole jobs.** A poster for the press, twelve icons, a shoot of raws and
@@ -15734,8 +15813,7 @@ without reading anything else.*
   it moved into frames, so a locked layer picked beside it stays put and a
   layer picked with its group stays in it; a step back in the History lets go
   of a stroke's end and a waiting crop, as undo does; and F2 names the layer
-  picked on the canvas. Limits: the arrows can move the view off the page; the
-  wheel only zooms, so a trackpad has no two-finger pan.
+  picked on the canvas. Limit: the arrows can move the view off the page.
   **A hundred-and-thirty-eighth audit (December 2026).** Its check of
   round 137: a damaged document opened while a PDF's or a raw's window
   stands is refused with the work under the window kept (`nothingComesBack`),

@@ -18,6 +18,7 @@ pub mod bilateral;
 pub mod blur;
 pub mod boolean;
 pub mod fit;
+pub mod hyphens;
 pub mod median;
 pub mod morph;
 pub mod pyramid;
@@ -1695,7 +1696,16 @@ pub fn filter_reach(doc: &Document) -> u32 {
 /// the page: how far past itself it can carry what it draws.
 pub fn reach_inside(doc: &Document, id: NodeId) -> u32 {
     let mut left = COPIES_WALKED;
-    subtree_reach(doc, id, Transform::default(), 0, &mut left)
+    subtree_reach(doc, id, Transform::default(), true, 0, &mut left)
+}
+
+/// How far past the layers in it one of these can draw: [`reach_inside`]
+/// without what a heal or a clone reads, which it draws nothing at. Counted,
+/// a photograph healed from three hundred pixels off was merged into a
+/// picture three hundred pixels larger on every side.
+pub fn spread_inside(doc: &Document, id: NodeId) -> u32 {
+    let mut left = COPIES_WALKED;
+    subtree_reach(doc, id, Transform::default(), false, 0, &mut left)
 }
 
 /// What the copies on the page add to [`filter_reach`], which counts what
@@ -1716,7 +1726,7 @@ fn copies_reach(doc: &Document) -> u32 {
         let known = copied.iter().position(|(at, ..)| at == of);
         let k = known.unwrap_or_else(|| {
             let mut left = COPIES_WALKED;
-            let here = subtree_reach(doc, *of, Transform::default(), 0, &mut left);
+            let here = subtree_reach(doc, *of, Transform::default(), true, 0, &mut left);
             copied.push((*of, here, 0));
             copied.len() - 1
         });
@@ -1728,7 +1738,7 @@ fn copies_reach(doc: &Document) -> u32 {
             continue;
         };
         let mut left = COPIES_WALKED;
-        let there = subtree_reach(doc, *of, map, 0, &mut left);
+        let there = subtree_reach(doc, *of, map, true, 0, &mut left);
         // A group works on what it holds; a filter, a clone or a frame on
         // the page under it.
         let mut at = *of;
@@ -1774,6 +1784,7 @@ fn subtree_reach(
     doc: &Document,
     at: NodeId,
     map: Transform,
+    reads: bool,
     depth: usize,
     left: &mut usize,
 ) -> u32 {
@@ -1784,9 +1795,10 @@ fn subtree_reach(
     let Ok(node) = doc.node(at) else { return 0 };
     let own = match &node.kind {
         NodeKind::Instance { of, .. } => match copy_map(doc, at) {
-            Some(inner) => subtree_reach(doc, *of, map.compose(inner), depth + 1, left),
+            Some(inner) => subtree_reach(doc, *of, map.compose(inner), reads, depth + 1, left),
             None => 0,
         },
+        NodeKind::Clone { .. } if !reads => 0,
         _ => match node_reach(doc, at, node) {
             0 => 0,
             // Never less than at its own size: a copy drawn smaller asks no
@@ -1798,7 +1810,7 @@ fn subtree_reach(
     doc.children_of(at)
         .map(|c| {
             c.iter()
-                .map(|&k| subtree_reach(doc, k, map, depth + 1, left))
+                .map(|&k| subtree_reach(doc, k, map, reads, depth + 1, left))
                 .fold(0u32, u32::saturating_add)
         })
         .unwrap_or(0)
@@ -1881,7 +1893,7 @@ pub fn reach_above(doc: &Document, id: NodeId) -> u32 {
                 let reach = match &node.kind {
                     NodeKind::Instance { .. } => {
                         let mut left = COPIES_WALKED;
-                        subtree_reach(doc, at, Transform::default(), 0, &mut left)
+                        subtree_reach(doc, at, Transform::default(), true, 0, &mut left)
                     }
                     _ => node_reach(doc, at, node),
                 };
@@ -2370,7 +2382,7 @@ fn readers(doc: &Document, showing: Showing) -> Vec<Reader<'_>> {
                 }
                 NodeKind::Instance { .. } => {
                     let mut left = COPIES_WALKED;
-                    match subtree_reach(doc, id, Transform::default(), 0, &mut left) {
+                    match subtree_reach(doc, id, Transform::default(), true, 0, &mut left) {
                         0 => {}
                         r => {
                             let r = r as f32;
@@ -8223,6 +8235,17 @@ fn blend_onto_itself(adjusted: LinearRgba, under: LinearRgba, mode: BlendMode) -
         b: laid.b * a,
         a,
     }
+}
+
+/// What a whole colour laid over another by a blend shows, each and the answer
+/// as the screen shows it.
+pub fn blended(own: [f32; 3], under: [f32; 3], mode: BlendMode) -> [f32; 3] {
+    let lit = |c: [f32; 3]| {
+        let [r, g, b] = c.map(chitrakar_color::srgb_to_linear);
+        LinearRgba { r, g, b, a: 1.0 }
+    };
+    let p = blend_or_over(lit(own), lit(under), mode);
+    [p.r, p.g, p.b].map(|v| chitrakar_color::linear_to_srgb(v.clamp(0.0, 1.0)))
 }
 
 fn blend_pixel(src: LinearRgba, dst: LinearRgba, mode: BlendMode) -> LinearRgba {
@@ -15476,11 +15499,9 @@ fn smeared(
         return part(original);
     };
     let n = taps.len();
-    // Every pixel of a row reads one sample the same whole pixels off, but
-    // where the offset falls so near a half that a sum may round either way:
-    // a sample at a time over the row, which is many pixels at once, in the
+    // Every pixel of a row reads one sample the same whole pixels off: a
+    // sample at a time over the row, which is many pixels at once, in the
     // order each pixel's own were always added.
-    let odd = |t: f32| (t - t.floor() - 0.5).abs() < 0.01;
     let (from, across) = ((write.x0 - clip.x0) as i64, (write.x1 - write.x0) as usize);
     let mut out = vec![LinearRgba::TRANSPARENT; write.area() as usize];
     for (row, y) in out
@@ -15488,7 +15509,7 @@ fn smeared(
         .zip((write.y0 - clip.y0) as i64..)
     {
         for &(tx, ty) in &taps {
-            let py = ((y as f32 + ty).rounded() as i64).clamp(0, h - 1);
+            let py = (y + whole_off(ty)).clamp(0, h - 1);
             let read = &original[(py * w) as usize..((py + 1) * w) as usize];
             let add = |acc: &mut LinearRgba, s: &LinearRgba| {
                 acc.r += s.r;
@@ -15496,14 +15517,7 @@ fn smeared(
                 acc.b += s.b;
                 acc.a += s.a;
             };
-            if odd(tx) || w > 1 << 16 {
-                for (acc, x) in row.iter_mut().zip(from..) {
-                    let px = ((x as f32 + tx).rounded() as i64).clamp(0, w - 1);
-                    add(acc, &read[px as usize]);
-                }
-                continue;
-            }
-            let dx = tx.rounded() as i64;
+            let dx = whole_off(tx);
             // Before the picture's edge, on it, and past it.
             let before = (-(from + dx)).clamp(0, across as i64) as usize;
             let within = (w - (from + dx)).clamp(before as i64, across as i64) as usize;
@@ -15529,6 +15543,14 @@ fn smeared(
         }
     }
     out
+}
+
+/// How many whole pixels off a sample is read, one all but half way between
+/// two from the further on. Worked out from the offset alone: added to where
+/// the pixel is first, which way a half went hung on where the region being
+/// drawn began, and an edit left a pixel here and there unlike its neighbours.
+fn whole_off(t: f32) -> i64 {
+    (t + 0.501).floor() as i64
 }
 
 /// Where a motion blur reads round each pixel, or `None` where it is no blur.
@@ -15574,8 +15596,7 @@ fn smeared_by_pixel(
         for x in (write.x0 - clip.x0) as i64..(write.x1 - clip.x0) as i64 {
             let mut acc = LinearRgba::TRANSPARENT;
             for &(tx, ty) in taps {
-                let px = (x as f32 + tx).rounded() as i64;
-                let py = (y as f32 + ty).rounded() as i64;
+                let (px, py) = (x + whole_off(tx), y + whole_off(ty));
                 let (px, py) = (px.clamp(0, w - 1), py.clamp(0, h - 1));
                 let s = original[(py * w + px) as usize];
                 acc.r += s.r;
@@ -18411,7 +18432,7 @@ pub fn artboard_margin_least(doc: &Document, id: NodeId, scale: f32) -> u32 {
 /// again as the last.
 pub fn drawn_reach(doc: &Document, id: NodeId) -> f32 {
     let mut left = COPIES_WALKED;
-    let filters = subtree_reach(doc, id, Transform::default(), 0, &mut left) as f32;
+    let filters = subtree_reach(doc, id, Transform::default(), true, 0, &mut left) as f32;
     filters + laid_reach(doc, id)
 }
 

@@ -1281,6 +1281,9 @@ pub struct Session {
     cache: Option<Surface>,
     /// Reused scratch surface for padded region renders under filters.
     scratch: Option<Surface>,
+    /// How far into `scratch` the window stands: as far as the last whole
+    /// frame read past its edges, and further once a region has read further.
+    margin: u32,
     /// Region of `cache` that must be recomputed before the next present,
     /// in document pixels — `render_cached` carries it into the cache's own
     /// resolution.
@@ -1368,6 +1371,8 @@ pub struct Session {
     last_touched: Option<NodeId>,
     /// See [`Session::merge_dimmed`].
     dimmed: bool,
+    /// See [`Session::merge_moved`].
+    moved: bool,
     /// What the last file brought in could not carry across, in words —
     /// a Photoshop file's adjustment layers, its effects — for the page
     /// to say rather than leave somebody to find.
@@ -1652,6 +1657,7 @@ impl Session {
             styles_kept: 0,
             cache: None,
             scratch: None,
+            margin: 0,
             stale: None,
             stale_more: Vec::new(),
             stale_all: true,
@@ -1676,6 +1682,7 @@ impl Session {
             pixels_recomputed: 0,
             last_touched: None,
             dimmed: false,
+            moved: false,
             import_notes: Vec::new(),
             raw: None,
             lens_profiles: Default::default(),
@@ -2452,9 +2459,9 @@ impl Session {
             }
             Command::MirrorCanvas { across_x } => {
                 if *across_x {
-                    "Mirror the page left to right".into()
+                    "Flip the page horizontally".into()
                 } else {
-                    "Mirror the page top to bottom".into()
+                    "Flip the page vertically".into()
                 }
             }
             Command::StraightenCanvas { degrees, .. } => {
@@ -2464,9 +2471,9 @@ impl Session {
                 format!("Scale the page to {width}×{height}")
             }
             Command::TurnCanvas { quarters } => match quarters % 4 {
-                1 => "Turn the page right".into(),
-                2 => "Turn the page upside down".into(),
-                3 => "Turn the page left".into(),
+                1 => "Rotate the page 90° clockwise".into(),
+                2 => "Rotate the page 180°".into(),
+                3 => "Rotate the page 90° anticlockwise".into(),
                 _ => "Leave the page as it is".into(),
             },
             // A batch of one kind of edit over several layers is that
@@ -4510,6 +4517,38 @@ impl Session {
         self.dimmed
     }
 
+    /// Whether the last merge changed the page: a layer blended into what it
+    /// was merged with worked on more than that.
+    pub fn merge_moved(&self) -> bool {
+        self.moved
+    }
+
+    /// The page as it looks, small: to tell whether a step changed it.
+    fn looked_at(&self) -> Result<Vec<[f32; 4]>, EngineError> {
+        let (w, h) = (self.doc.meta.width as f32, self.doc.meta.height as f32);
+        let k = (600.0 / w.max(h)).min(1.0);
+        let (sw, sh) = ((w * k).ceil() as u32, (h * k).ceil() as u32);
+        let mut surface = Surface::new(sw.max(1), sh.max(1));
+        let clip = ClipRect {
+            x0: 0,
+            y0: 0,
+            x1: surface.width,
+            y1: surface.height,
+        };
+        let view = Transform {
+            a: k,
+            d: k,
+            ..Default::default()
+        };
+        let everything = chitrakar_render::Showing::Everything;
+        chitrakar_render::render_showing_at(&self.doc, &mut surface, clip, view, everything)?;
+        Ok(surface
+            .pixels
+            .iter()
+            .map(|p| [p.r, p.g, p.b, p.a].map(|v| chitrakar_color::linear_to_srgb(v.min(1.0))))
+            .collect())
+    }
+
     /// What stands in the way of merging `ids`, asked before anything is
     /// done; or their parent, its children and those of `ids` that show, in
     /// their order — or the picture that is what merging it would make.
@@ -4941,6 +4980,7 @@ impl Session {
 
     pub fn merge_layers(&mut self, ids: &[NodeId]) -> Result<NodeId, EngineError> {
         self.dimmed = false;
+        self.moved = false;
         let (parent, siblings, showing, top) = match self.merge_checks(ids)? {
             Ok(found) => found,
             Err(as_it_is) => return Ok(as_it_is),
@@ -5101,7 +5141,11 @@ impl Session {
         // them, so the picture keeps it; anything else cannot be one
         // picture. (Darkening, lightening and screening layers make the
         // same together only where they are wholly opaque: half faded,
-        // two darkening layers merged lost their darkening.)
+        // two darkening layers merged lost their darkening.) But for a plain
+        // layer under them all, which is what most of a shadow or a glow is
+        // merged into: over it they make what they made, and where it lets
+        // the page through, near enough to be told of (`merge_moved`).
+        let mut before = None;
         let shared_blend = {
             use chitrakar_doc::BlendMode as B;
             let blends = showing
@@ -5113,9 +5157,12 @@ impl Session {
                 let first = blends[0];
                 if blends.iter().all(|b| *b == first) && first == B::Multiply {
                     Some(first)
+                } else if plain(&first) {
+                    before = Some(self.looked_at()?);
+                    None
                 } else {
                     return Err(EngineError::BadCommand(
-                        "those layers come down on what is under them in ways one picture cannot: merge layers that are Normal, or all Multiply, or set them to one of those first".into(),
+                        "those layers come down on what is under them in ways one picture cannot: merge them with the layer they are over, or only layers that are all Multiply".into(),
                     ));
                 }
             } else {
@@ -5169,6 +5216,11 @@ impl Session {
         // nothing but the distance a filter can carry a picture.
         let mut reach: Option<[f32; 4]> = None;
         for id in &showing {
+            // (Nor does a clipped one past what it is clipped to: a heal
+            // stroke run over a photograph's edge.)
+            if scratch.node(*id)?.clipped {
+                continue;
+            }
             if let Bounds::Rect(a, b, c, d) =
                 chitrakar_render::drawn_bounds_in_parent_space(&scratch, *id)?
             {
@@ -5193,7 +5245,7 @@ impl Session {
         // The reach is in page pixels; the box is in the layers' space. And
         // of what is merged, not of all the page holds: with a twirl under
         // it, a small rectangle came out a picture three times the page.
-        let spread = (chitrakar_render::reach_inside(&scratch, gathered) as f32)
+        let spread = (chitrakar_render::spread_inside(&scratch, gathered) as f32)
             .min(self.doc.meta.width.max(self.doc.meta.height) as f32)
             / k;
         let inked = [x0, y0, x1, y1];
@@ -5432,6 +5484,15 @@ impl Session {
                 format!("Merge {} layers into a picture", showing.len())
             }),
         )?;
+        if let Some(before) = before {
+            let after = self.looked_at()?;
+            let off = before
+                .iter()
+                .zip(&after)
+                .filter(|(a, b)| a.iter().zip(*b).any(|(a, b)| (a - b).abs() > 0.03));
+            // (Edges are drawn a hair otherwise in a picture.)
+            self.moved = off.count() > before.len() / 200;
+        }
         Ok(new_id)
     }
 
@@ -14835,9 +14896,9 @@ impl Session {
                 },
                 Some(
                     if by > 0.0 {
-                        "Grow what is picked"
+                        "Expand what is picked"
                     } else {
-                        "Shrink what is picked"
+                        "Contract what is picked"
                     }
                     .into(),
                 ),
@@ -14862,9 +14923,9 @@ impl Session {
             },
             Some(
                 if by > 0.0 {
-                    "Grow what is picked"
+                    "Expand what is picked"
                 } else {
-                    "Shrink what is picked"
+                    "Contract what is picked"
                 }
                 .into(),
             ),
@@ -20078,6 +20139,18 @@ impl Session {
                 if self.read_at.is_some() || past > PAST_THE_WINDOW {
                     return self.repaint_far(clip, view);
                 }
+                // Every region is drawn with the window in the same place on
+                // the scratch surface, where the whole of it was last drawn:
+                // moved over by what each happened to read, the numbers were
+                // rounded elsewhere, and a pixel a filter reads from between
+                // two came out the other one — specks left behind by a layer
+                // moved away, until the page was drawn afresh.
+                let margin = if clip == full {
+                    past
+                } else {
+                    past.max(self.margin)
+                };
+                self.margin = margin;
                 // Less than the page — one layer on its own, or the
                 // picture under the work — is drawn with the same room
                 // past the window as the page: a feathered mask, or a
@@ -20086,7 +20159,7 @@ impl Session {
                 // out solid or cut by where the window sat.
                 let showing = self.showing;
                 let everything = showing == chitrakar_render::Showing::Everything;
-                if past == 0 {
+                if margin == 0 {
                     let cache = self.cache.as_mut().unwrap();
                     if everything {
                         chitrakar_render::render_region_at(&self.doc, cache, clip, view)?;
@@ -20095,33 +20168,34 @@ impl Session {
                     }
                     self.pixels_recomputed += clip.area();
                 } else {
-                    // A scratch surface the window's size and `past` more
-                    // on every side, the view moved over by `past` to
+                    // A scratch surface the window's size and `margin` more
+                    // on every side, the view moved over by `margin` to
                     // match, so the region and the ring round it — past
                     // the window's edge too — are worked out together and
                     // only the region is kept. The page's own edge still
                     // stops what is drawn: past it there is nothing.
-                    let (sw, sh) = (w + 2 * past, h + 2 * past);
+                    let (sw, sh) = (w + 2 * margin, h + 2 * margin);
                     if self.scratch.as_ref().map(|s| (s.width, s.height)) != Some((sw, sh)) {
                         self.scratch = Some(Surface::new(sw, sh));
                     }
                     let scratch = self.scratch.as_mut().unwrap();
-                    let shifted = Transform::translation(past as f32, past as f32).compose(view);
+                    let shifted =
+                        Transform::translation(margin as f32, margin as f32).compose(view);
                     let compute = ClipRect {
-                        x0: clip.x0,
-                        y0: clip.y0,
-                        x1: clip.x1 + 2 * past,
-                        y1: clip.y1 + 2 * past,
+                        x0: clip.x0 + margin - past,
+                        y0: clip.y0 + margin - past,
+                        x1: clip.x1 + margin + past,
+                        y1: clip.y1 + margin + past,
                     };
                     // Only the region is kept, so a filter need only be
                     // worked out over it and as far past it as the
                     // filters above read; the ring round it is there
                     // to be read, and is composited but not filtered.
                     scratch.wanted = Some(ClipRect {
-                        x0: clip.x0 + past,
-                        y0: clip.y0 + past,
-                        x1: clip.x1 + past,
-                        y1: clip.y1 + past,
+                        x0: clip.x0 + margin,
+                        y0: clip.y0 + margin,
+                        x1: clip.x1 + margin,
+                        y1: clip.y1 + margin,
                     });
                     if everything {
                         chitrakar_render::render_region_at(&self.doc, scratch, compute, shifted)?;
@@ -20132,8 +20206,8 @@ impl Session {
                     }
                     let cache = self.cache.as_mut().unwrap();
                     for y in clip.y0..clip.y1 {
-                        let from = (((y + past) * sw + clip.x0 + past) as usize)
-                            ..(((y + past) * sw + clip.x1 + past) as usize);
+                        let from = (((y + margin) * sw + clip.x0 + margin) as usize)
+                            ..(((y + margin) * sw + clip.x1 + margin) as usize);
                         let to = ((y * w + clip.x0) as usize)..((y * w + clip.x1) as usize);
                         cache.pixels[to].copy_from_slice(&scratch.pixels[from]);
                     }
@@ -34696,6 +34770,83 @@ mod tests {
         assert_eq!(cached, fresh.to_srgb8(), "incremental cache diverged");
     }
 
+    /// A layer hidden and shown again under warps and blurs leaves the very
+    /// pixels a whole frame has: a region is drawn with the window where the
+    /// whole of it was, or what a warp reads from between two pixels is the
+    /// other one, and specks are left behind.
+    #[test]
+    fn a_region_redrawn_is_what_the_whole_frame_has() {
+        use chitrakar_doc::Filter;
+        let mut s = Session::new(520, 420, ColorMode::Rgb);
+        let mut ids = Vec::new();
+        for i in 0..12 {
+            let id = add_rect(&mut s, "r", 37.0, 23.0);
+            let turn = (i as f32 * 0.37).sin_cos();
+            s.apply(Command::SetTransform {
+                id,
+                transform: Transform {
+                    a: turn.1,
+                    b: turn.0,
+                    c: -turn.0,
+                    d: turn.1,
+                    e: 31.3 + (i * 97 % 430) as f32,
+                    f: 27.7 + (i * 61 % 350) as f32,
+                },
+            })
+            .unwrap();
+            ids.push(id);
+        }
+        for filter in [
+            Filter::Ripple {
+                amplitude: 7.0,
+                wavelength: 41.0,
+            },
+            Filter::Pinch {
+                amount: 0.4,
+                radius: 0.25,
+                center: [0.5, 0.5],
+            },
+            Filter::MotionBlur {
+                distance: 9.0,
+                degrees: 20.0,
+            },
+        ] {
+            let index = s.doc.children_of(s.doc.root()).unwrap().len();
+            s.apply(Command::AddNode {
+                parent: s.doc.root(),
+                index,
+                node: Box::new(Node::filter("f", filter)),
+            })
+            .unwrap();
+        }
+        s.set_viewport(1.0385417, -18.0, -31.0, 500, 380);
+        let (whole, _) = s.render_cached().unwrap();
+        let whole = whole.pixels.clone();
+        for id in ids {
+            s.apply(Command::SetVisible { id, visible: false }).unwrap();
+            s.render_cached().unwrap();
+            s.undo().unwrap();
+            let (now, region) = s.render_cached().unwrap();
+            // (All of it where another test has just brought in a font, which
+            // every page is drawn afresh for.)
+            assert!(region.is_some());
+            // (A blur's running sum starts elsewhere: a millionth is that.)
+            let apart = |a: chitrakar_color::LinearRgba, b: chitrakar_color::LinearRgba| {
+                (a.r - b.r).abs().max((a.a - b.a).abs()) > 2e-6
+            };
+            let off: Vec<_> = (0..whole.len())
+                .filter(|&i| apart(now.pixels[i], whole[i]))
+                .map(|i| (i % 500, i / 500, now.pixels[i], whole[i]))
+                .collect();
+            assert!(
+                off.is_empty(),
+                "{id:?} left {} pixels behind, {region:?}: {:?}",
+                off.len(),
+                &off[..off.len().min(6)]
+            );
+        }
+    }
+
     #[test]
     fn an_edit_entirely_off_screen_presents_nothing() {
         let mut session = Session::new(400, 400, ColorMode::Rgb);
@@ -36140,8 +36291,19 @@ mod tests {
             blend: chitrakar_doc::BlendMode::Normal,
         })
         .unwrap();
-        let err = s.merge_layers(&[kids[1], kids[2]]).unwrap_err().to_string();
-        assert!(err.contains("one picture cannot"), "{err}");
+        // A plain layer with a blend over part of it: one picture, and said
+        // to have changed the page, since the rest of it worked on the sky.
+        s.merge_layers(&[kids[1], kids[2]]).unwrap();
+        assert!(s.merge_moved(), "the part past it worked on the sky");
+        s.undo().unwrap();
+        // All of it over the plain one, and the page is as it was.
+        let before = s.render().unwrap().to_srgb8();
+        s.merge_layers(&kids).unwrap();
+        assert!(!s.merge_moved());
+        let after = s.render().unwrap().to_srgb8();
+        let most = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).max();
+        assert!(most <= Some(2), "the page is as it was, to {most:?} levels");
+        s.undo().unwrap();
         // Two darkening layers, half faded: merged, the darkening went.
         for id in [kids[1], kids[2]] {
             s.apply(Command::SetBlendMode {
@@ -61857,6 +62019,18 @@ mod tests {
         .unwrap();
         let masked = shown_page(&s);
         near(at(&masked, 140, 70), at(&masked, 170, 70));
+        s.undo().unwrap();
+        // Merged, a picture as large as the photograph, and the page as it
+        // was: how far the heal reads was counted as what it draws.
+        let one = s.merge_layers(&[a, on_a]).unwrap();
+        let NodeKind::Raster(r) = &s.document().node(one).unwrap().kind else {
+            panic!("a picture")
+        };
+        assert_eq!([r.width, r.height], [100, 100]);
+        for (i, (p, q)) in shown_page(&s).iter().zip(&shown).enumerate() {
+            let off = (0..4).map(|k| p[k].abs_diff(q[k])).max().unwrap();
+            assert!(off <= 2, "at {},{}: {p:?} for {q:?}", i % 400, i / 400);
+        }
     }
 
     /// A heal dragged over a thing is taken from beside it, and not from the

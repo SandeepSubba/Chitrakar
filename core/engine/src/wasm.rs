@@ -1177,6 +1177,12 @@ impl WasmSession {
         self.inner.takes_none(doing, &ids)
     }
 
+    /// Whether the last merge changed the page, a blend in it having worked
+    /// on more than was merged.
+    pub fn merge_moved(&self) -> bool {
+        self.inner.merge_moved()
+    }
+
     /// Whether the last merge lost light brighter than white.
     pub fn merge_dimmed(&self) -> bool {
         self.inner.merge_dimmed()

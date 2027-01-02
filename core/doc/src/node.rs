@@ -2214,6 +2214,11 @@ pub struct TextSpec {
     /// written before lists were is paragraphs.
     #[serde(default)]
     pub list: TextList,
+    /// The language a word too long for what is left of its line is broken
+    /// in, with a hyphen, by its two letters ("en", "de"). Empty, as in
+    /// every block written before there was a choice, is words left whole.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyphens: String,
 }
 
 /// A stretch of a block set differently from the rest: the same choices
@@ -2345,6 +2350,7 @@ impl TextSpec {
             along_offset: 0.0,
             runs: Vec::new(),
             list: TextList::None,
+            hyphens: String::new(),
         }
     }
 
@@ -2522,6 +2528,8 @@ impl TextSpec {
             along_offset,
             runs: _,
             list,
+            // (Said of lines, which a piece is not asked about.)
+            hyphens: _,
         } = self;
         let mut spec = TextSpec {
             text: String::new(),
@@ -2541,6 +2549,7 @@ impl TextSpec {
             along_offset: *along_offset,
             runs: Vec::new(),
             list: *list,
+            hyphens: String::new(),
         };
         let Some(run) = run else {
             return spec;

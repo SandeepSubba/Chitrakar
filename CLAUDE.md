@@ -289,7 +289,8 @@ same way, and both paths read the clip.
 A fade is mixed in light on the page and as the colours are shown in a PDF, so
 `Meets` in `pdf.rs` writes the share that comes to the page's colour over what
 is under each layer (`Below`: paper shows through as it is shown, a group's own
-content or the page through the group; in ink by the press's mixing).
+content or the page through the group; in ink by the press's mixing). With a
+blend, it is the fade to what the blend comes to there (`Below::blended`).
 
 A mask is written in its layer's *parent's* space, so a move of the layer
 has to bring it along: `Session::with_masks` adds that to any step that only
@@ -307,11 +308,16 @@ mask shows (`held_bounds_of`). A heal's shift of tone is worked out by cells
 along the stroke (`HealTones` in core/render, and the `fs_heal_*` passes of
 the shader, which change together).
 
+The brush bar's Show and Hide, X and D say what the brush does in a mask in
+hand (`maskHides`); "Add mask" (`brushMask`) gives a layer one and takes it in
+hand.
+
 Select › Select and Mask (`app/src/SelectAndMask.tsx`, Ctrl+Alt+R; Layer ›
 Mask › Refine edge opens it too) works on the edge of what is picked, or of the
 picked layer's mask. The engine holds it in `Session::matting`
 (`core/engine/src/matting.rs`): the photograph at halved sizes, what is kept,
-and the window's own brush strokes with their own undo; `matte_view` works out
+and the window's own brush strokes, whose undo the window keeps together with
+its sliders' (`past`); `matte_view` works out
 only the part in view, at the size it is seen, and nothing in the document
 changes before `matte_finish` (a selection, the mask, or a new layer with one;
 one step). The sums are `Edge` in `core/render/src/refine.rs`. While it is open
@@ -324,6 +330,11 @@ where they stand, so `core/engine/src/pages.rs` keeps pages that stand in
 even rows standing so: ask `pages_laid` before a change to one and give
 the answer to `settle_pages` after it. A PDF of them
 unwraps each (`lay_bare` in `pdf.rs`), so it is drawn as a bare page is.
+
+A region of the page redrawn has to be what the whole frame has there: every
+region is drawn with the window in the same place on the scratch surface
+(`Session::margin`), and a filter's arithmetic may not hang on where the region
+it is given begins.
 
 A mask can also be a gradient (`MaskKind::Gradient`: all at `from`,
 none at `to`, linear or radial), which is what Lightroom's graduated
@@ -398,8 +409,10 @@ which button groups the bar shows; `prefs.brushes` is the brushes kept
 by name, shown as chips over the paint tools' row. `prefs.recentColors` is the
 last eight colours used, a round-chipped row under the palette. `app/src/tools.ts` is the one table
 of tools — names, keys, icons, the rail's five sections — that the rail,
-the keyboard handler and that page all read; the keys are defaults, and
-`boundKeys(prefs.toolKeys)` is what is read at run time, so a tool key
+the keyboard handler and that page all read; the letters come in two sets
+(`KEY_SETS`: Photoshop's, which is the default, and the editor's own first
+ones, `prefs.keySet`), and `boundKeys(prefs.toolKeys, prefs.keySet)` is what
+is read at run time, so a tool key
 rebound on the Tools page (press its key button, then the key; a key
 another tool holds changes hands; Backspace restores) reaches the
 handler, the tooltips and the keys sheet alike. `app/src/commands.ts` is

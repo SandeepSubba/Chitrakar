@@ -4856,6 +4856,7 @@ pub fn every_command(f: &Fixture) -> Vec<Command> {
                         line_height: 1.3,
                         letter_spacing: 0.5,
                         paragraph_spacing: 4.0,
+                        hyphens: "en".into(),
                         list: crate::TextList::Bullet,
                     }),
                 },

@@ -430,7 +430,9 @@ impl Matting {
         if r <= l || b <= t {
             return (out, None);
         }
-        let room = edge.room().ceil() as usize;
+        // (As far round as the view reads, or the edge brush has less to go
+        // by than it had in the picture shown.)
+        let room = (edge.room() + self.brush()).ceil() as usize;
         let piece = Piece {
             level: 0,
             x0: l.saturating_sub(room),
@@ -637,7 +639,7 @@ impl Session {
             picture: picture.is_some(),
             selection: picked.is_some(),
             locked: id.is_some_and(|id| self.unlocked(id).is_err()),
-            hair: (w.max(h) as f32 / 150.0).round().clamp(4.0, 40.0),
+            hair: (w.max(h) as f32 / 50.0).round().clamp(4.0, 120.0),
         };
         self.matting = Some(Box::new(Matting {
             layer: id,
@@ -986,12 +988,24 @@ impl Session {
             return bad("nothing is left of it with these settings");
         }
         let (w, h) = (m.sizes[0].0 as u32, m.sizes[0].1 as u32);
-        let mut grey = Vec::with_capacity(keep.len() * 4);
-        for v in &keep {
-            grey.extend([255, 255, 255, *v]);
+        // A mask goes on a little past the photograph as it is at its edge:
+        // ending with it, it cut the softness off a turned picture's own
+        // border, which came out in steps.
+        let past = match layer {
+            Some(_) => (w.max(h) / 128).clamp(2, 64),
+            None => 0,
+        };
+        let (gw, gh) = (w + past * 2, h + past * 2);
+        let mut grey = Vec::with_capacity((gw * gh * 4) as usize);
+        for y in 0..gh {
+            let row = (y.saturating_sub(past).min(h - 1) * w) as usize;
+            for x in 0..gw {
+                let v = keep[row + x.saturating_sub(past).min(w - 1) as usize];
+                grey.extend([255, 255, 255, v]);
+            }
         }
         drop(keep);
-        let name = self.doc.add_resource(w, h, grey);
+        let name = self.doc.add_resource(gw, gh, grey);
         let Some(id) = layer else {
             let region = m.mask_of(name, w, h, m.to_page);
             self.apply_labeled(
@@ -1006,7 +1020,10 @@ impl Session {
         let Some(inside) = chitrakar_render::invert(parent) else {
             return bad("that layer's group is squashed flat");
         };
-        let mask = m.mask_of(name, w, h, inside.compose(m.to_page));
+        let to_page = m
+            .to_page
+            .compose(Transform::translation(-(past as f32), -(past as f32)));
+        let mask = m.mask_of(name, gw, gh, inside.compose(to_page));
         let on = if to == "layer" {
             let copies = self.duplicate_nodes(&[id], false)?;
             match copies.first() {
@@ -1245,6 +1262,74 @@ mod tests {
             .matte_view(edge, "mask", 1.0, (true, false), NEAR)
             .unwrap();
         assert_eq!(first[(200 * 400 + 45) * 4], 0);
+    }
+
+    /// OK hands back what was shown, the edge brush's hair with it where the
+    /// stroke stands beside the piece; and hair is looked for over a fiftieth
+    /// of the photograph at first.
+    #[test]
+    fn what_was_shown_is_what_is_handed_back() {
+        let at = Transform::default();
+        let (mut s, id) = with_hair(at);
+        pick_head(&mut s, at);
+        let info = s.matte_begin(Some(id)).unwrap();
+        assert_eq!(info.hair, 6.0);
+        s.matte_press(MatteBrush::Edge, [110.0, 75.0], 28.0);
+        s.matte_drag([190.0, 75.0]);
+        let edge = MatteEdge::default();
+        let shown = s
+            .matte_view(edge, "mask", 1.0, (false, false), NEAR)
+            .unwrap();
+        s.matte_finish(edge, "mask").unwrap();
+        let page = s.render_scaled(1.0, None).unwrap();
+        for y in 0..240usize {
+            for x in 0..300usize {
+                let (had, has) = (
+                    shown[(y * 400 + x) * 4] as f32,
+                    page.pixels[y * 400 + x].a * 255.0,
+                );
+                assert!(
+                    (had - has).abs() < 3.0,
+                    "{had} shown, {has} given at {x},{y}"
+                );
+            }
+        }
+    }
+
+    /// A turned photograph's own border is as soft under the mask it is given
+    /// as it was without one.
+    #[test]
+    fn a_mask_given_leaves_a_turned_border_soft() {
+        let (sin, cos) = 0.1f32.sin_cos();
+        let at = Transform {
+            a: cos,
+            b: sin,
+            c: -sin,
+            d: cos,
+            e: 60.0,
+            f: 20.0,
+        };
+        let (mut s, id) = with_hair(at);
+        let bare = s.render_scaled(1.0, None).unwrap();
+        let all = chitrakar_doc::VectorShape::Rect {
+            width: 400.0,
+            height: 320.0,
+            radius: 0.0,
+        };
+        s.pick_region(all, Transform::default(), "replace").unwrap();
+        s.matte_begin(Some(id)).unwrap();
+        s.matte_finish(MatteEdge::default(), "mask").unwrap();
+        let worn = s.render_scaled(1.0, None).unwrap();
+        for (i, (a, b)) in bare.pixels.iter().zip(&worn.pixels).enumerate() {
+            assert!(
+                (a.a - b.a).abs() < 0.02,
+                "{} without, {} with, at {},{}",
+                a.a,
+                b.a,
+                i % 400,
+                i / 400
+            );
+        }
     }
 
     /// A page of several things and no photograph picked is worked from as it

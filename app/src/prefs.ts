@@ -22,7 +22,7 @@
 import { COMMANDS, ROW_CHORDS, asPressed, claimable, isChord, type CommandKeys, type MenuKeys } from "./commands";
 import { useCallback, useEffect, useState } from "react";
 import { cleanPresets, KEPT_MOST, NAME_MOST, type DevelopPreset } from "./develop";
-import { ALWAYS_SHOWN, KEYED_TOOLS, TOOL_KEYS, type Tool, type ToolKeys, isTool } from "./tools";
+import { ALWAYS_SHOWN, KEY_SETS, type KeySet, type Tool, type ToolKeys, isTool } from "./tools";
 
 export type Units = "px" | "mm" | "in";
 /** How the chrome is coloured: as the system says, or dark or light
@@ -88,6 +88,8 @@ export const PDF_PICTURES: readonly number[] = [92, 80, 0];
 
 export const EXPORT_FORMATS: readonly ExportFormat[] = ["png", "jpeg", "webp", "pdf", "svg", "tiff", "psd"];
 
+export type WheelDoes = "auto" | "zoom" | "scroll";
+
 export type Prefs = {
   /** What the rulers and the geometry fields read in. */
   units: Units;
@@ -118,6 +120,9 @@ export type Prefs = {
   grid: number;
   /** Whether guides are drawn. */
   showGuides: boolean;
+  /** What the wheel does over the page: a mouse's zooms and two fingers on
+   * a trackpad move it, or both the one or the other. */
+  wheel: WheelDoes;
   /** How near a thing has to come before it catches, in screen pixels. */
   snap: number;
   /** The brushes in hand: the vector brush's width, the paint brush's
@@ -197,6 +202,8 @@ export type Prefs = {
    * of its default. Only what differs from the defaults is kept, so a
    * default that changes reaches everyone who did not rebind it. */
   toolKeys: ToolKeys;
+  /** Whose letters the rest answer to. */
+  keySet: KeySet;
   /** The command chords rebound: what each named command answers to
    * instead of the chord it shipped with. Only what differs is kept. */
   commandKeys: CommandKeys;
@@ -255,6 +262,7 @@ export const DEFAULTS: Prefs = {
   grid: 0,
   showGuides: true,
   snap: 6,
+  wheel: "auto",
   brushWidth: 8,
   paintWidth: 24,
   paintSoftness: 0.5,
@@ -288,6 +296,7 @@ export const DEFAULTS: Prefs = {
   masksStay: false,
   hiddenTools: [],
   toolKeys: {},
+  keySet: "photoshop",
   commandKeys: {},
   menuKeys: {},
   exportSetups: [],
@@ -445,6 +454,7 @@ export function clamp(p: Prefs): Prefs {
     alignTo: p.alignTo === "page" || p.alignTo === "key" ? p.alignTo : "selection",
     grid: n(Math.round(p.grid), 0, 512, 0),
     snap: n(Math.round(p.snap), 0, 64, 6),
+    wheel: (["auto", "zoom", "scroll"] as const).find((w) => w === p.wheel) ?? "auto",
     brushWidth: n(p.brushWidth, 1, 64, 8),
     paintWidth: n(p.paintWidth, 1, 1000, 24),
     paintSoftness: n(p.paintSoftness, 0, 1, 0.5),
@@ -531,18 +541,18 @@ export function clamp(p: Prefs): Prefs {
       }
       return out;
     })(),
-    // Only tools that hold a key, one character each, each key once,
-    // and nothing that only says the default again.
+    keySet: KEY_SETS.find((s) => s === p.keySet) ?? DEFAULTS.keySet,
+    // One character each, each key once. (One that says what its tool has
+    // in the letters in use is kept: it says something else in the others.)
     toolKeys: (() => {
       const out: ToolKeys = {};
       const raw = p.toolKeys;
       if (!raw || typeof raw !== "object") return out;
       const seen = new Set<string>();
       for (const [t, k] of Object.entries(raw as Record<string, unknown>)) {
-        if (!isTool(t) || !KEYED_TOOLS.has(t) || typeof k !== "string") continue;
+        if (!isTool(t) || typeof k !== "string") continue;
         const key = k.toLowerCase();
         if (!/^[a-z0-9]$/.test(key) || seen.has(key)) continue;
-        if (TOOL_KEYS[key] === t) continue;
         seen.add(key);
         out[t] = key;
       }

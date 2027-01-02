@@ -54,18 +54,19 @@ import {
   type CommandId,
 } from "./commands";
 import { forgetFaces, keptNames } from "./localFonts";
-import { UI_SCALES, withSettingsReset, type ExportFormat, type FingerDoes, type Prefs, type Theme, type Units } from "./prefs";
+import { UI_SCALES, withSettingsReset, type ExportFormat, type FingerDoes, type Prefs, type Theme, type Units, type WheelDoes } from "./prefs";
 import {
   ALWAYS_SHOWN,
-  KEYED_TOOLS,
-  KEY_FAMILIES,
+  KEY_SETS,
+  KEY_SET_NAMES,
+  type KeySet,
   RAIL,
   SELECT_TOOLS,
   SHAPE_TOOLS,
   TOOL_ABOUT,
   TOOL_ICONS,
-  TOOL_KEYS,
   boundKeys,
+  ownKey,
   type Tool,
   type ToolKeys,
 } from "./tools";
@@ -241,7 +242,7 @@ export function PreferencesDialog({
 
   /** The tool keys as they stand, and which tool is waiting for a key
    * to be pressed for it. */
-  const keys = useMemo(() => boundKeys(prefs.toolKeys), [prefs.toolKeys]);
+  const keys = useMemo(() => boundKeys(prefs.toolKeys, prefs.keySet), [prefs.toolKeys, prefs.keySet]);
   const [listening, setListening] = useState<Tool | null>(null);
   /** The chords as they stand, and which command or menu row is
    * waiting for one: `cmd:<id>` or `row:<id>`. */
@@ -367,25 +368,26 @@ export function PreferencesDialog({
       // (Brush given V, Pen given B, then Move restored: Brush's own B
       // was Pen's, and P picked nothing).
       const asked = restoring
-        ? (Object.entries(TOOL_KEYS).find(([, t]) => t === tool)?.[0] ?? "")
+        ? (ownKey(prefs.keySet, tool) ?? "")
         : pressed;
       if (restoring || (/^[a-z0-9]$/.test(pressed) && !e.ctrlKey && !e.metaKey && !e.altKey)) {
         // A key another tool holds changes hands: that tool gets the
         // key this one had, so nothing is left unreachable by the
         // swap. A key nobody holds is simply taken.
         const holder = keys.byKey[asked];
-        const had = keys.hint[tool].toLowerCase();
-        if (holder && holder !== tool) {
+        const had = keys.own[tool].toLowerCase();
+        if (holder && holder !== tool && keys.own[holder].toLowerCase() === asked) {
           // Restoring, the tool that held this default goes back to its
           // own when that is free (or is this tool's, which is moving
           // off it), and only otherwise takes the key this one had.
-          const own = Object.entries(TOOL_KEYS).find(([, t]) => t === holder)?.[0];
+          const own = ownKey(prefs.keySet, holder);
           const ownFree = own !== undefined && (!keys.byKey[own] || keys.byKey[own] === tool);
           if (restoring && ownFree) delete next[holder];
           else if (had) next[holder] = had;
           else delete next[holder];
         }
-        next[tool] = asked;
+        if (asked) next[tool] = asked;
+        else delete next[tool];
       } else {
         // A modifier or an arrow is not a tool key, and nor is a chord
         // (Ctrl+B was taken as a plain B); keep listening, and say so.
@@ -394,15 +396,15 @@ export function PreferencesDialog({
       }
       setRefused(null);
       // A rebinding that only says the default again is not kept.
-      for (const t of Object.keys(next) as Tool[]) {
-        if (next[t] && TOOL_KEYS[next[t]!] === t) delete next[t];
-      }
+      // (Of this tool's: another's may be what it was given in the other
+      // set of letters, and is its key there.)
+      if (next[tool] && ownKey(prefs.keySet, tool) === next[tool]) delete next[tool];
       setPrefs({ toolKeys: next });
       setListening(null);
     };
     window.addEventListener("keydown", key, true);
     return () => window.removeEventListener("keydown", key, true);
-  }, [listening, keys, prefs.toolKeys, setPrefs]);
+  }, [listening, keys, prefs.toolKeys, prefs.keySet, setPrefs]);
 
   /** A number typed into a field, kept as typed until it is one in
    * range (`NumberField`): a field cleared to type a new number read as
@@ -559,7 +561,7 @@ export function PreferencesDialog({
                 key={g.id}
                 className={g.id === group ? "prefs-tab active" : "prefs-tab"}
                 aria-pressed={g.id === group}
-                data-first-stop={g.id === group ? "" : undefined}
+                data-first-stop={g.id === group ? (group === "tools" ? "ahead" : "") : undefined}
                 // Named outright: on a phone the word beside the icon is
                 // put away, and a hidden word names nothing.
                 aria-label={g.label}
@@ -684,6 +686,19 @@ export function PreferencesDialog({
                     <option value="pan">Moves the page</option>
                   </select>
                   <span className="hint">on a touch screen; two fingers always move it</span>
+                </label>
+                <label className="row">
+                  The wheel
+                  <select
+                    value={prefs.wheel}
+                    onChange={(e) => setPrefs({ wheel: e.target.value as WheelDoes })}
+                    aria-label="The wheel"
+                  >
+                    <option value="auto">Zooms; two fingers on a trackpad scroll</option>
+                    <option value="zoom">Zooms, a trackpad's too</option>
+                    <option value="scroll">Scrolls, a mouse's too</option>
+                  </select>
+                  <span className="hint">{macWords("Ctrl or Alt held always zooms")}</span>
                 </label>
                 {num("Arrow key moves", prefs.nudge, (v) => setPrefs({ nudge: v }), {
                   min: 0.1,
@@ -813,6 +828,21 @@ export function PreferencesDialog({
                   a key another tool holds changes hands, and {onAMac() ? "Delete" : "Backspace"}{" "}
                   puts a key back to what it shipped as.
                 </p>
+                <label className="row">
+                  Tool letters
+                  <select
+                    value={prefs.keySet}
+                    // The keys a person gave stay theirs over either.
+                    onChange={(e) => setPrefs({ keySet: e.target.value as KeySet })}
+                    aria-label="Tool letters"
+                  >
+                    {KEY_SETS.map((s) => (
+                      <option key={s} value={s}>
+                        {KEY_SET_NAMES[s]}
+                      </option>
+                    ))}
+                  </select>
+                </label>
                 {RAIL_ROWS.map((section, i) => (
                   <div className="prefs-tools" key={i} role="group" aria-label={RAIL_NAMES[i]}>
                     {section.map((t) => {
@@ -839,40 +869,27 @@ export function PreferencesDialog({
                             />
                             <Icon name={TOOL_ICONS[t]} size={16} />
                             <span>{t}</span>
-                            {KEYED_TOOLS.has(t) ? (
-                              <button
-                                type="button"
-                                className={
-                                  listening === t ? "prefs-key listening" : "prefs-key"
-                                }
-                                aria-label={`${t} key: ${listening === t ? "waiting for a key" : keys.hint[t] || "none"}`}
-                                title={
-                                  listening === t
-                                    ? "Press the key for it; Escape leaves it as it is"
-                                    : `The key that picks ${t}: press to change it${
-                                        t in prefs.toolKeys ? " (rebound)" : ""
-                                      }`
-                                }
-                                onClick={(e) => {
-                                  e.preventDefault();
-                                  setRefused(null);
-                                  setListening(listening === t ? null : t);
-                                }}
-                              >
-                                {listening === t ? "press…" : keys.hint[t] || "none"}
-                              </button>
-                            ) : (
-                              <span className="hint" title="Its family's key, then Shift+ that key (once for each step along the family)">
-                                {keys.hint[t]
-                                  ? (() => {
-                                      // As many shifts as it is along its family:
-                                      // the lasso is two from the marquee.
-                                      const at = KEY_FAMILIES.find((f) => f.includes(t))?.indexOf(t) ?? 1;
-                                      return `${keys.hint[t]}, then shift+${keys.hint[t]}${at > 1 ? ` ×${at}` : ""}`;
-                                    })()
-                                  : "—"}
-                              </span>
-                            )}
+                            <button
+                              type="button"
+                              className={
+                                listening === t ? "prefs-key listening" : "prefs-key"
+                              }
+                              aria-label={`${t} key: ${listening === t ? "waiting for a key" : keys.own[t] || (keys.hint[t] ? keys.hint[t].replace(/^.*then /, "") : "none")}`}
+                              title={
+                                listening === t
+                                  ? "Press the key for it; Escape leaves it as it is"
+                                  : `The key that picks ${t}: press to change it${
+                                      t in prefs.toolKeys && prefs.toolKeys[t] !== ownKey(prefs.keySet, t) ? " (rebound)" : ""
+                                    }`
+                              }
+                              onClick={(e) => {
+                                e.preventDefault();
+                                setRefused(null);
+                                setListening(listening === t ? null : t);
+                              }}
+                            >
+                              {listening === t ? "press…" : keys.own[t] || (keys.hint[t] ? keys.hint[t].replace(/^.*then /, "") : "none")}
+                            </button>
                           </label>
                           {listening === t && refusal}
                         </Fragment>

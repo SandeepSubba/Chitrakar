@@ -751,6 +751,8 @@ pub struct TextLook {
     pub letter_spacing: f32,
     pub paragraph_spacing: f32,
     pub list: TextList,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub hyphens: String,
 }
 
 impl TextLook {
@@ -768,6 +770,7 @@ impl TextLook {
             letter_spacing: spec.letter_spacing,
             paragraph_spacing: spec.paragraph_spacing,
             list: spec.list,
+            hyphens: spec.hyphens.clone(),
         }
     }
 
@@ -799,6 +802,7 @@ impl TextLook {
         spec.letter_spacing = self.letter_spacing;
         spec.paragraph_spacing = self.paragraph_spacing;
         spec.list = self.list;
+        spec.hyphens = self.hyphens.clone();
     }
 }
 

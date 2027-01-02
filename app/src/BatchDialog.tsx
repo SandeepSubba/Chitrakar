@@ -175,11 +175,14 @@ export function BatchDialog({
     window.addEventListener("beforeunload", ask);
     return () => window.removeEventListener("beforeunload", ask);
   }, []);
+  const goRef = useRef<HTMLButtonElement>(null);
   const leaveRef = useRef(leave);
   leaveRef.current = leave;
   useEffect(() => {
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape" && !runningRef.current) leaveRef.current();
+      // Enter in a box is the window's answer, as in every other.
+      if (e.key === "Enter" && e.target instanceof HTMLInputElement && !runningRef.current) goRef.current?.click();
     };
     document.addEventListener("keydown", key);
     return () => document.removeEventListener("keydown", key);
@@ -416,7 +419,7 @@ export function BatchDialog({
             <>
               <button className="mask-button" onClick={leave}>{failures.length > 0 ? "Close" : "Cancel"}</button>
               {(failures.length === 0 || unwritten.current !== null) && (
-                <button className="mask-button primary" onClick={() => void run()}>
+                <button ref={goRef} className="mask-button primary" data-first-stop onClick={() => void run()}>
                   Export {files.length}
                 </button>
               )}
