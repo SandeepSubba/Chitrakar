@@ -33390,6 +33390,16 @@ assert(
   for (let i = 0; i < 40 && (await spots()).some((v) => v >= 40); i++) await page.waitForTimeout(200);
   const stood = [await spots(), await X.inputValue(), await Y.inputValue(), Object.values(r), Object.values((await page.locator("#engine-page").boundingBox()) ?? {})];
   assert(stood[0].every((v) => v < 40), `a spot on each (${JSON.stringify(stood)})`);
+  // Gone to Y in the frame that Enter in X was pressed in, the caret stays.
+  const went = await page.evaluate(async () => {
+    const box = (n) => document.querySelector(`input[aria-label="${n} position"]`);
+    box("X").focus();
+    box("X").dispatchEvent(new KeyboardEvent("keydown", { key: "Enter", bubbles: true }));
+    box("Y").focus();
+    await new Promise((done) => requestAnimationFrame(() => requestAnimationFrame(done)));
+    return document.activeElement?.getAttribute("aria-label");
+  });
+  assert(went === "Y position", `Y gone to straight after Enter in X keeps the caret (${went})`);
   await pickTool("Heal");
   for (const x of [250, 470]) {
     await page.mouse.click(r.x + x * s, r.y + 200 * s);
@@ -36105,6 +36115,21 @@ assert(
   await p.keyboard.press("Escape");
   await w.waitFor({ state: "detached" });
   assert((await p.locator(".topbar-tools").evaluate((el) => el.inert)) === false && (await p.locator(".ants polygon").count()) > 0, "Escape closes it and leaves everything as it was");
+  // None of the bar's selection settings is cut off, in a small window or at a larger size.
+  const whole = () =>
+    bar.evaluate((el) => {
+      const b = [...el.querySelectorAll("button")].find((x) => x.textContent.startsWith("Select and Mask")).getBoundingClientRect();
+      const on = [b.left + 2, b.right - 2].map((x) => document.elementFromPoint(x, (b.top + b.bottom) / 2)?.textContent);
+      return on.every((t) => t === "Select and Mask…");
+    });
+  for (const key of ["m", "w"]) {
+    await p.keyboard.press(key);
+    for (const width of [1440, 1366, 1280, 1200, 1100, 1000, 910]) {
+      await p.setViewportSize({ width, height: 900 });
+      await p.waitForTimeout(150);
+      assert(await whole(), `Select and Mask is whole in the bar at ${width} wide (${key})`);
+    }
+  }
   await ctx.close();
 }
 

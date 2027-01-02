@@ -2603,7 +2603,12 @@ function fieldKeys(e: React.KeyboardEvent<HTMLInputElement>): void {
   const name = el.getAttribute("aria-label");
   el.blur();
   if (!name) return;
+  const left = document.activeElement;
   requestAnimationFrame(() => {
+    // Gone on to another box before the frame came, it is left there: taken
+    // back, a Y typed straight after an X on a busy machine went into X.
+    const on = document.activeElement;
+    if (on && on !== left && on !== document.body) return;
     const again = [...document.querySelectorAll<HTMLInputElement>("input")].find(
       (i) => i.getAttribute("aria-label") === name,
     );
@@ -25093,6 +25098,32 @@ export function App() {
               onValue={(v) => setWandTolerance(v / 100)}
             />
   );
+  // What is done with a selection is the longest thing the bar says, and what
+  // is past its end is cut off with nothing to say there is more: a button at
+  // the last was never seen whole. What the menus or the keys have as well
+  // gives way, a step at a time, until all of it fits (`data-fit` in
+  // styles.css).
+  const toolsRef = useRef<HTMLDivElement>(null);
+  const saysSelection = docked && SELECT_TOOLS.includes(tool as never) && antRings.length > 0;
+  useLayoutEffect(() => {
+    const bar = toolsRef.current;
+    if (!bar || !saysSelection) return;
+    const fit = () => {
+      const said = bar.querySelector(".tool-options.docked");
+      if (!said) return;
+      for (let step = 0; step <= 9; step++) {
+        bar.dataset.fit = String(step);
+        if (said.scrollWidth <= said.clientWidth) return;
+      }
+    };
+    const seen = new ResizeObserver(fit);
+    seen.observe(bar);
+    fit();
+    return () => {
+      seen.disconnect();
+      delete bar.dataset.fit;
+    };
+  }, [saysSelection, tool, hasIcc, proofing, prefs]);
   const wandReachBox = (
             <select
               className="tool-ratio"
@@ -25208,9 +25239,9 @@ export function App() {
                   <label className="tool-option">
                     Feather
                     {featherBox}
-                    px
+                    <span className="tool-unit">px</span>
                   </label>
-                  <label className="tool-option">
+                  <label className="tool-option gives-grow">
                     Grow by
                     <NumberField
                       min={-200}
@@ -25231,7 +25262,7 @@ export function App() {
                         }
                       }}
                     />
-                    px
+                    <span className="tool-unit">px</span>
                   </label>
                   <button
                     className={`mask-button${veilOn ? " active" : ""}`}
@@ -25246,11 +25277,11 @@ export function App() {
                   >
                     Wash
                   </button>
-                  <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
+                  <button className="mask-button gives-save" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
                     Save selection
                   </button>
                   <button
-                    className="mask-button"
+                    className="mask-button opens-matte"
                     title={`Select and Mask — find hair, smooth, soften and shift the edge, and make a mask or a layer of it${chords.menuOf["select-and-mask"] ? ` (${chordLabel(chords.menuOf["select-and-mask"])})` : ""}`}
                     onClick={openMatte}
                   >
@@ -25692,7 +25723,7 @@ export function App() {
       {/* The buttons, a row of their own under the menus, as every
           editor of this kind has them: beside the Help menu they read as
           one more menu that had lost its words. */}
-      <div className="topbar-tools" role="toolbar" aria-label="Toolbar">
+      <div ref={toolsRef} className="topbar-tools" role="toolbar" aria-label="Toolbar">
         {/* The handful of things reached for constantly. All of them
             were in the menus and nowhere else, which is two presses and
             a read for something like zooming out — and the icons for

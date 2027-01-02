@@ -13930,7 +13930,10 @@ without reading anything else.*
   a second or two, as only what is in view is worked out, and takes about
   three seconds at OK. The bar's settings for a selection stood a hand
   apart, and the feather was a number with no name at the rail's foot: they
-  are side by side, Feather first. Left: on a phone the window covers half
+  are side by side, Feather first, and the bar measures them (`data-fit`):
+  in a smaller window the zoom's buttons and what else the menus have give
+  way, where the last button was cut off in any narrower than 1440 pixels.
+  Left: on a phone the window covers half
   the picture, and a photograph whose corners were moved is worked on as
   the page shows it.
 
