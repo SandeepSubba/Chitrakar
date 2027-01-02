@@ -878,6 +878,11 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     The menus and the top of the window, as Photoshop and Affinity have
+     them: File, Edit, Image, Layer, Text, Select, Filter, View, Window and
+     Help in the title bar with the document's name, the tool's options in
+     one place under them, and on Windows and Linux one bar where there
+     were three.
      The two-hundredth, a recheck of the nine before and five whole jobs: a
      region copied, cut, deleted, carried or nudged just after healing is
      the photograph's, its heal with it, and half a drawing in lines meets
@@ -13902,6 +13907,26 @@ without reading anything else.*
   and PDF of a 100-megapixel photograph under ten adjustments, of 2,000
   brush strokes and of a poster of twenty photographs, ten seconds to a
   minute.
+
+  **The menus and the top of the window (January 2027).** Asked for: the
+  menus were all over the place, and came after the top bar. They are in
+  Photoshop's order and by its names where it has one. Image holds what is
+  the document's: the adjustments (Layer › New adjustment layer has them
+  too), Image size (which was Resize page) and Canvas size, turning,
+  straightening, the pages and the press profile, which were two menus,
+  Adjust and Page. Text has bold, italic, underline, text to shapes and the
+  fonts, which were under File; Window has the panel's parts, hiding and
+  resetting; Repeat is with Duplicate in Edit, Paste in place with Paste,
+  and Stroke to shape and Picture to shapes are paths'. Every row kept its
+  id, so a key given to one still reaches it. On Windows and Linux the
+  desktop app had the system's title bar, the system's menus and the page's
+  own bar over one another: its window has no system bar now, and the page
+  draws one with the menus, the name and the window's buttons
+  (`app/src/titleBar.ts`). A Mac keeps its own. A web app installed from
+  Chrome or Edge can have the menus in its title bar as well. The tool's
+  options stay in one place beside undo, where they were a strip over the
+  canvas that came and went; the selection's buttons come with a tool that
+  picks. Left: the shell's bar has been run on Linux and not on Windows.
 
   **A two-hundredth audit (January 2027): the nine before again, and five
   whole jobs.** A poster for the press, twelve icons, a shoot of raws and

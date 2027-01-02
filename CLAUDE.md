@@ -207,6 +207,20 @@ keys (bar, submenus, the canvas's menu); and `WINDOWS` in App.tsx is
 what makes the editor's own keys stand down. A drop-down whose options
 are actions is an `ActionSelect`, so its arrows browse rather than add.
 
+The top of the window is two rows. The first is its title bar as well as
+the menus (File, Edit, Image, Layer, Text, Select, Filter, View, Window,
+Help, in Photoshop's order; one table, `menus` in App.tsx, whose row ids
+never change, since a person's keys hang on them), with the document's
+name in the middle. The second holds buttons and the tool's options, in one place
+(`docked`; at 900 wide or less they are a strip over the canvas). Who
+draws the title bar is in `app/src/titleBar.ts`: on a Mac the shell gives
+the menus to the system's bar (`nativeMenu.ts`); on Windows and Linux its
+window is made without decorations (`tauri.windows.conf.json`,
+`tauri.linux.conf.json`, which repeat the window of `tauri.conf.json`, as
+a list is replaced whole) and the page draws the bar with the window's
+buttons (smoke 9hj); an installed web app may lay the row in its title bar
+(`window-controls-overlay`).
+
 On a phone (640 wide or 500 tall, or less) the menus are a drawer behind
 one Menus button and the bar is one row (smoke 11a); the suite's
 `menuItem` goes through the drawer whenever there is no menubar. On a
@@ -294,7 +308,7 @@ along the stroke (`HealTones` in core/render, and the `fs_heal_*` passes of
 the shader, which change together). Refine edge (`core/render/src/refine.rs`,
 `Session::refined_edge`) works a cut-out's edge out again from its photograph.
 
-A document's pages are frames: Page › Add a page (`Session::add_page`)
+A document's pages are frames: Image › Pages › Add a page (`Session::add_page`)
 puts what is on the bare page into a first one, and `frames_are_pages`
 tells them from frames that crop a photograph on a flyer. Their order is
 where they stand, so `core/engine/src/pages.rs` keeps pages that stand in

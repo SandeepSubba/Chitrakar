@@ -1097,7 +1097,7 @@ pub fn import_svg(data: &[u8]) -> Result<ImportedSvg, String> {
     let boxes = letters_as_boxes(tree.root());
     if !boxes.is_empty() {
         notes.push(format!(
-            "its words hold letters no font here has ({}), which come in as boxes: add a font that has them (File › Add font…) and place the file again",
+            "its words hold letters no font here has ({}), which come in as boxes: add a font that has them (Text › Add font…) and place the file again",
             boxes.iter().take(6).map(|c| c.to_string()).collect::<Vec<_>>().join(" "),
         ));
     }

@@ -339,7 +339,7 @@ impl Session {
             of -= 1;
             if of == 0 {
                 return Err(EngineError::BadCommand(
-                    "one page more would be past what a document can hold: make the pages smaller (Page \u{203a} Resize page), or begin another document for the rest".into(),
+                    "one page more would be past what a document can hold: make the pages smaller (Image \u{203a} Image size), or begin another document for the rest".into(),
                 ));
             }
         };

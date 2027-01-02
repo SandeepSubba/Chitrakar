@@ -92,6 +92,9 @@ export const ROW_CHORDS: Readonly<MenuKeys> = {
   "Adjustment-invert": "mod+i",
   guides: "mod+;",
   "hide-panels": "mod+\\",
+  // Only where the row is: the shell's own title bar on Windows and Linux.
+  // A Mac has it from the system's menu.
+  quit: "mod+q",
 };
 
 /** Whether a chord may be given to a command or a menu row. A letter

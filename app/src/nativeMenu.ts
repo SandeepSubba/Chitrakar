@@ -211,25 +211,28 @@ async function make(menus: MenuSpec[], dispatch: (id: string) => void, appName: 
         }),
       ]
     : [];
+  // The Window menu begins with the window itself, minimised and closed the
+  // way every other Mac app allows.
+  const ofTheWindow = await Promise.all([
+    PredefinedMenuItem.new({ item: "Minimize" }),
+    PredefinedMenuItem.new({ item: "Maximize" }),
+    PredefinedMenuItem.new({ item: "CloseWindow" }),
+    sep(),
+  ]);
   const submenus = await Promise.all(
     menus.map(async (m) =>
-      Submenu.new({ text: said(m.label), items: [...(await rows(m.entries)), ...(m.id === "edit" ? inText : [])] }),
+      Submenu.new({
+        text: said(m.label),
+        items: [
+          ...(m.id === "window" ? ofTheWindow : []),
+          ...(await rows(m.entries)),
+          ...(m.id === "edit" ? inText : []),
+        ],
+      }),
     ),
   );
 
-  // A Window menu, so the window can be minimised and closed the way
-  // every other Mac app allows.
-  const windowMenu = await Submenu.new({
-    text: "Window",
-    items: await Promise.all([
-      PredefinedMenuItem.new({ item: "Minimize" }),
-      PredefinedMenuItem.new({ item: "Maximize" }),
-      sep(),
-      PredefinedMenuItem.new({ item: "CloseWindow" }),
-    ]),
-  });
-
-  const menu = await kept(api.Menu.new({ items: [app, ...submenus, windowMenu] }));
+  const menu = await kept(api.Menu.new({ items: [app, ...submenus] }));
   const before = await menu.setAsAppMenu();
   const old = before ? [...up, before] : up;
   up = made;

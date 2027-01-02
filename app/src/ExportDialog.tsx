@@ -1126,7 +1126,7 @@ export function ExportDialog({
               PDF went out as screen colour with nothing said, while the
               bar said CMYK. */}
           {format === "pdf" && session.cmyk && !hasIcc
-            ? " This CMYK document has no press profile, so its PDF is in screen colour (RGB): load the printer's profile (Page › Load press profile…) to write inks."
+            ? " This CMYK document has no press profile, so its PDF is in screen colour (RGB): load the printer's profile (Image › Load press profile…) to write inks."
             : ""}
         </p>
         {lacks.coarse.length > 0 && !pickedOnly && (
@@ -1141,7 +1141,7 @@ export function ExportDialog({
             {lacks.unread.length > 0 &&
               `Not in this file: ${listed(lacks.unread)}, too large to be opened with the rest of the document. `}
             {lacks.boxes.length > 0 &&
-              `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: File › Add font… adds one that has them.`}
+              `${listed(lacks.boxes)} ${lacks.boxes.length > 1 ? "have" : "has"} letters the font does not, written as empty boxes: Text › Add font… adds one that has them.`}
           </p>
         )}
         {!spec.scales && format !== "tiff" && format !== "pdf" && halfClear.length > 0 && (

@@ -162,14 +162,14 @@ body {
   border-bottom: 1px solid var(--border);
 }
 
-/* Two rows, as an editor of this kind has them: the menus, with the
-   name of what is open at the far end where a title sits; and under
-   them the buttons. The buttons had sat on the menus' own row after
-   Help, where they read as one more menu that had lost its words. Each
-   row is one row tall; a row wider than the window would scroll the
-   whole page sideways and slide the canvas under the tool rail, so what
-   only informs gives way first (below), and the browser suite asks at
-   the widths a laptop is. */
+/* Two rows, as Photoshop has them. The first is the window's title bar
+   as much as it is the menus': the mark, the menus, the name of what is
+   open in the middle, and the window's buttons where the page draws them.
+   Under it the buttons, and what the tool in hand can be told. Each row is
+   one row tall; one wider than the window would scroll the whole page
+   sideways and slide the canvas under the tool rail, so what only informs
+   gives way first (below), and the browser suite asks at the widths a
+   laptop is. */
 .topbar-menus,
 .topbar-tools {
   display: flex;
@@ -179,6 +179,13 @@ body {
   height: 2.4rem;
 }
 
+.topbar-menus {
+  height: 2.1rem;
+  padding-top: 0;
+  padding-bottom: 0;
+  gap: 0.4rem;
+}
+
 .topbar-tools {
   gap: 0.4rem;
   border-top: 1px solid var(--line);
@@ -186,7 +193,8 @@ body {
 
 /* A hairline between the groups of buttons, so a row of a dozen icons
    reads as the four things they are. */
-.topbar-tools > .chrome-group + .chrome-group {
+.topbar-tools > .chrome-group + .chrome-group,
+.topbar-tools > .tool-options.docked {
   padding-left: 0.4rem;
   border-left: 1px solid var(--line);
 }
@@ -203,10 +211,6 @@ body {
   white-space: nowrap;
 }
 
-.topbar.one-row .cursor-readout {
-  display: none;
-}
-
 /* Nor where the pointer is a finger, which is only over the page while
    it presses: a hundred and fifty pixels of the bar for a figure that
    follows nothing. */
@@ -216,13 +220,80 @@ body {
   }
 }
 
-/* The name of what is open, at the menus' far end. */
-.topbar-menus .doc-name {
-  margin-left: auto;
+/* The name of what is open, in the middle of the room the menus leave. */
+.doc-title {
+  flex: 1 1 0;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 0.35rem;
+  align-self: stretch;
 }
 
-/* Where there is no row of menus — a phone's drawer, the desktop app's
-   system bar — the two rows are one, as the bar always was there. */
+/* The window's buttons, to the window's own corner: a pointer thrown there
+   lands on Close. */
+.window-buttons {
+  display: flex;
+  align-self: stretch;
+  margin-right: -0.7rem;
+}
+
+.window-buttons button {
+  display: grid;
+  place-items: center;
+  width: 2.9rem;
+  border: 0;
+  border-radius: 0;
+  background: none;
+  color: var(--text);
+  cursor: default;
+}
+
+.window-buttons svg {
+  width: 10px;
+  height: 10px;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1;
+}
+
+.window-buttons button:hover {
+  background: color-mix(in srgb, var(--text) 12%, transparent);
+}
+
+.window-buttons button.close:hover {
+  background: #c42b1c;
+  color: #fff;
+}
+
+/* Installed from a browser that hands the page its title bar (Chrome and
+   Edge, with the chevron beside the window's buttons), the menus' row is
+   that bar: as tall, clear of the buttons either side, and carried by. */
+@media (display-mode: window-controls-overlay) {
+  .topbar:not(.one-row) .topbar-menus {
+    box-sizing: border-box;
+    height: max(2.1rem, env(titlebar-area-height, 2.1rem));
+    padding-left: calc(env(titlebar-area-x, 0px) + 0.7rem);
+    padding-right: calc(
+      100vw - env(titlebar-area-x, 0px) - env(titlebar-area-width, 100vw) + 0.7rem
+    );
+    -webkit-app-region: drag;
+    app-region: drag;
+  }
+
+  .topbar-menus :is(button, input, .menubar, .menu-pop) {
+    -webkit-app-region: no-drag;
+    app-region: no-drag;
+  }
+
+  .topbar.one-row {
+    padding-top: env(titlebar-area-height, 0px);
+  }
+}
+
+/* Where there is no row of menus — a phone's drawer, a Mac's system bar —
+   the two rows are one. */
 .topbar.one-row {
   flex-direction: row;
   align-items: center;
@@ -232,70 +303,65 @@ body {
 }
 
 .topbar.one-row .topbar-menus,
-.topbar.one-row .topbar-tools {
+.topbar.one-row .topbar-tools,
+.topbar.one-row .doc-title {
   display: contents;
 }
 
-.topbar.one-row .topbar-menus .doc-name {
-  margin-left: 0;
+.topbar.one-row .doc-facts,
+.topbar.one-row .brand {
+  display: none;
 }
 
-/* The wordmark goes first — the name over the door, which the window's
-   own title bar says anyway — and then the facts about the document,
-   whose mode, size and resolution the panel's fields say too. The
-   badges beside them stay, since a profile being loaded is said nowhere
-   else on screen. Everything that can be pressed stays. */
-@media (max-width: 1180px) {
-  .brand {
-    display: none;
-  }
-}
-
+/* What only informs goes as the window narrows: the document's facts, which
+   the panel's fields say too, then the pointer's place, then the zoom's
+   buttons beside the box that says it (View has them). The badges stay,
+   since a profile being loaded is said nowhere else on screen. A larger
+   interface (Preferences › Appearance) fills the rows sooner, so it gives
+   the same things up at a wider window, in proportion. */
 @media (max-width: 1060px) {
   .doc-facts {
     display: none;
   }
 }
+@media (max-width: 1200px) {
+  .cursor-readout,
+  :root[data-scale="large"] .doc-facts {
+    display: none;
+  }
+}
+@media (max-width: 1350px) {
+  :root[data-scale="large"] .cursor-readout,
+  :root[data-scale="larger"] .doc-facts {
+    display: none;
+  }
+}
+@media (max-width: 1500px) {
+  :root[data-scale="larger"] .cursor-readout {
+    display: none;
+  }
+}
+@media (max-width: 1100px) {
+  .topbar-tools .chrome-group[aria-label="Zoom"] {
+    display: none;
+  }
+}
+@media (max-width: 1240px) {
+  :root[data-scale="large"] .topbar-tools .chrome-group[aria-label="Zoom"] {
+    display: none;
+  }
+}
+@media (max-width: 1375px) {
+  :root[data-scale="larger"] .topbar-tools .chrome-group[aria-label="Zoom"] {
+    display: none;
+  }
+}
 
-/* A window too narrow for every group in the buttons' row lets the
-   selection's go — each is a row of the Select menu — rather than
-   wrapping the zoom field onto a third line. Measured: at 780 to 840
-   the panel's button, or the zoom with it, went to a third row. */
-@media (max-width: 860px) {
-  .topbar-tools .chrome-group[aria-label="Selection"] {
-    display: none;
-  }
-}
-/* And narrower still, before-and-after (View has it), which at 660 left
-   the panel's button alone on a third row. */
-@media (max-width: 700px) {
-  .topbar-tools .chrome-group[aria-label="Before"] {
-    display: none;
-  }
-}
-
-/* Touch-sized buttons fill the row sooner too: at 910–970 wide on a
-   touch screen the zoom field ran off the window's edge, and a mobile
-   browser widened its whole layout to fit it. */
-@media (pointer: coarse) and (max-width: 1000px) {
-  .topbar-tools .chrome-group[aria-label="Selection"] {
-    display: none;
-  }
-}
-@media (pointer: coarse) and (max-width: 1100px) {
-  :root[data-scale="large"] .topbar-tools .chrome-group[aria-label="Selection"],
+/* Then the selection's buttons, each a row of the Select menu, where a
+   press profile's Proof and Gamut or a finger's larger buttons are in the
+   row with them. */
+@media (max-width: 1130px) {
   :root[data-scale="larger"] .topbar-tools .chrome-group[aria-label="Selection"] {
-    display: none;
-  }
-}
-
-/* A press profile loaded brings Proof and Gamut into the row, which the
-   widths above were not measured with: the row gives the selection's
-   buttons up that much sooner, and on touch screens before-and-after
-   too (both are rows of the menus). */
-@media (max-width: 1150px) {
-  :root[data-scale="large"] .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Selection"],
-  :root[data-scale="larger"] .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Selection"] {
     display: none;
   }
 }
@@ -304,17 +370,16 @@ body {
     display: none;
   }
 }
-@media (pointer: coarse) and (max-width: 1300px) {
-  :root:not([data-scale="compact"]) .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Before"] {
+
+/* And narrower still, before-and-after (View has it), which at 660 left
+   the panel's button alone on a third row; with a profile loaded, sooner. */
+@media (max-width: 700px) {
+  .topbar-tools .chrome-group[aria-label="Before"] {
     display: none;
   }
 }
-
-/* With a mouse, too, a little later than without the profile: and on a
-   phone the proof's own words give way to the zoom and the panel's
-   button (View has Soft proof and Gamut warning). */
-@media (max-width: 1000px) {
-  .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Selection"] {
+@media (pointer: coarse) and (max-width: 1300px) {
+  :root:not([data-scale="compact"]) .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Before"] {
     display: none;
   }
 }
@@ -324,8 +389,15 @@ body {
     display: none;
   }
 }
+/* On a phone the proof's own words give way to the zoom and the panel's
+   button (View has Soft proof and Gamut warning). */
 @media (max-width: 640px) {
   .topbar .chrome-group[aria-label="Soft proofing"] {
+    display: none;
+  }
+}
+@media (max-width: 950px) {
+  :root[data-scale="larger"] .topbar .chrome-group[aria-label="Soft proofing"] {
     display: none;
   }
 }
@@ -340,46 +412,11 @@ body {
   }
 }
 
-/* A larger interface (Preferences › Appearance) fills the rows sooner,
-   so it gives the same things up at a wider window, in proportion. */
-@media (max-width: 860px) {
-  :root[data-scale="large"] .topbar-tools .chrome-group[aria-label="Selection"] { display: none; }
-}
-/* Measured again at Larger: the row needed 989 pixels, and from 951 to
-   988 the zoom box was cut and the page scrolled sideways. */
-@media (max-width: 1000px) {
-  :root[data-scale="larger"] .topbar-tools .chrome-group[aria-label="Selection"] { display: none; }
-}
-/* And with a press profile, Larger wants the selection's buttons gone by
-   1200 and the proof's own words by 950 (View has both). */
-@media (max-width: 1210px) {
-  :root[data-scale="larger"] .topbar-tools:has(.chrome-group[aria-label="Soft proofing"]) .chrome-group[aria-label="Selection"] {
-    display: none;
-  }
-}
-@media (max-width: 950px) {
-  :root[data-scale="larger"] .topbar .chrome-group[aria-label="Soft proofing"] {
-    display: none;
-  }
-}
-@media (max-width: 1330px) {
-  :root[data-scale="large"] .brand { display: none; }
-}
-@media (max-width: 1195px) {
-  :root[data-scale="large"] .doc-facts { display: none; }
-}
-@media (max-width: 1475px) {
-  :root[data-scale="larger"] .brand { display: none; }
-}
-@media (max-width: 1325px) {
-  :root[data-scale="larger"] .doc-facts { display: none; }
-}
-
 .brand {
-  font-weight: 700;
-  color: var(--accent-text);
-  letter-spacing: -0.01em;
-  padding-right: 0.35rem;
+  width: 1.25rem;
+  height: 1.25rem;
+  flex: none;
+  pointer-events: none;
 }
 
 /* The zoom, read and set in one place. Narrow enough for three digits,
@@ -478,9 +515,6 @@ body {
      starts small and grows into what room there is, up to its usual. */
   .topbar-menus .doc-name {
     min-width: 2rem;
-    width: auto;
-    flex: 1 1 2rem;
-    max-width: 9rem;
   }
 }
 
@@ -979,6 +1013,56 @@ body {
   box-shadow: 0 4px 16px var(--shadow);
   font-size: 0.75rem;
   color: var(--muted);
+}
+
+/* On the bar under the menus, where there is room for it: no float, and
+   always there, so the canvas stays where it is as tools change. */
+.tool-options.docked {
+  position: static;
+  flex: 1 1 0;
+  min-width: 0;
+  max-width: none;
+  align-self: stretch;
+  padding: 0 0.4rem;
+  background: none;
+  border: 0;
+  border-left: 1px solid var(--line);
+  border-radius: 0;
+  box-shadow: none;
+  scrollbar-width: none;
+}
+
+/* The brush has the most to say: its sliders are shorter here, its chips
+   stand without their word, and up to a wide window the zoom's buttons make
+   room for them. What is still past the edge scrolls. */
+.tool-options.docked .paint-softness,
+.tool-options.docked .paint-opacity {
+  width: 4.5rem;
+}
+
+.tool-options.docked .tool-option-name {
+  display: none;
+}
+
+@media (max-width: 1440px) {
+  .topbar-tools:has(.docked .paint-softness) .chrome-group[aria-label="Zoom"] {
+    display: none;
+  }
+}
+
+.tool-name {
+  display: flex;
+  align-items: center;
+  gap: 0.35rem;
+  flex: none;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.tool-about {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .tool-option {
@@ -3930,26 +4014,30 @@ button.fold:hover {
   stroke-width: 1;
 }
 
-/* The document's name, typed in the bar beside its size. */
+/* The document's name, typed in the bar's middle as a title is written. */
 .doc-name {
-  /* It shrinks before the bar overflows: eight menu labels and every
-     chrome group at once come close to a wide window's width, and a bar
-     a few pixels too wide scrolls the whole page sideways — which slides
-     the canvas under the tool rail. The name is the thing that can give
-     up room without anything becoming unreachable. */
-  min-width: 3rem;
+  /* As wide as what it says where the browser can tell, and it shrinks
+     before the bar overflows: the name is the thing that can give up room
+     without anything becoming unreachable. */
+  min-width: 2.5rem;
   width: 9rem;
-  max-width: 14rem;
+  max-width: 22rem;
   flex: 0 1 auto;
-  margin-left: auto;
-  padding: 0.15rem 0.4rem;
+  padding: 0.1rem 0.4rem;
   border: 1px solid transparent;
   border-radius: 4px;
   background: none;
   color: var(--text);
   font: inherit;
-  font-size: 0.85rem;
-  text-align: right;
+  font-size: 0.82rem;
+  text-align: center;
+  text-overflow: ellipsis;
+}
+@supports (field-sizing: content) {
+  .doc-name {
+    field-sizing: content;
+    width: auto;
+  }
 }
 .doc-name:hover {
   border-color: var(--border);
@@ -3957,7 +4045,6 @@ button.fold:hover {
 .doc-name:focus {
   border-color: var(--accent-line);
   outline: none;
-  text-align: left;
 }
 
 /* The About window: three facts in a column. */

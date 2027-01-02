@@ -888,7 +888,7 @@ export function PreferencesDialog({
                   setPrefs({ barDocument: v }),
                   "new, open, place, save, export",
                 )}
-                {check("Region actions on the bar", prefs.barSelection, (v) =>
+                {check("Region actions on the bar, while picking", prefs.barSelection, (v) =>
                   setPrefs({ barSelection: v }),
                   "pick out, invert, subject, feather",
                 )}
@@ -1015,7 +1015,7 @@ export function PreferencesDialog({
                 <p className="modal-aside">
                   How this screen shows colour. Nothing here changes the
                   document — the profile it will be printed through is the
-                  file's own and is loaded from Page › Load press profile….
+                  file's own and is loaded from Image › Load press profile….
                 </p>
                 <div className="row">
                   <span>Monitor profile</span>

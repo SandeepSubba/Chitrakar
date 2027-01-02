@@ -410,8 +410,8 @@ assert(
 );
 assert(
   (await page.locator(".topbar .menu-label").allTextContents()).join(",") ===
-    "File,Edit,Select,Layer,Adjust,Filter,Page,View,Help",
-  "menu bar carries File, Edit, Select, Layer, Adjust, Filter, Page, View and Help",
+    "File,Edit,Image,Layer,Text,Select,Filter,View,Window,Help",
+  "the menus are Photoshop's, in its order",
 );
 await page.click('.menu-label:text-is("File")');
 await page.waitForTimeout(120);
@@ -4000,7 +4000,7 @@ assert(
   assert((await overlay.count()) === 0, "let go of alt and they are gone");
   // An adjustment picked beside the layer is not what is measured from:
   // its box is the page, and the distances were the page's edges.
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(200);
   await page.locator('.layer-name:text-is("Rect 1")').click();
   await page.locator('.layer-name:text-is("Exposure")').click({ modifiers: ["Shift"] });
@@ -7087,7 +7087,7 @@ assert(
   assert(await inked(50, 40), "with a mark in its top left");
   assert(!(await inked(550, 40)), "and nothing in its top right");
 
-  await menuClick("Page", "Rotate 90° clockwise");
+  await menuClick("Image", "Rotate 90° clockwise");
   await page.waitForTimeout(400);
   const [w1, h1] = await size();
   assert(h1 > w1, `turned right it stands on its end (${w1}x${h1})`);
@@ -7096,7 +7096,7 @@ assert(
   assert(await inked(260, 50), "the mark went round to the right");
   assert(!(await inked(50, 50)), "and left where it was");
 
-  await menuClick("Page", "Rotate 180°");
+  await menuClick("Image", "Rotate 180°");
   await page.waitForTimeout(400);
   assert(await inked(40, 550), "upside down puts it at the bottom left");
 
@@ -7133,7 +7133,7 @@ assert(
 
   // Anchored at the top left, a bigger page adds its room to the right
   // and below — so the mark does not move at all.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   assert(
     await page.isVisible('[role="dialog"][aria-label="Canvas size"]'),
@@ -7151,7 +7151,7 @@ assert(
   await page.waitForTimeout(300);
   // Anchored in the middle, the same growth is shared all round, so the
   // mark moves by half of it: a hundred across and a hundred down.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   await page.locator('input[aria-label="Canvas width"]').fill("600");
   await page.locator('input[aria-label="Canvas height"]').fill("500");
@@ -7163,11 +7163,11 @@ assert(
 
   // Mirroring keeps the page's size and crosses what is on it. The mark
   // sits 100..180 across a 600-wide page, so it lands at 420..500.
-  await menuClick("Page", "Flip page horizontal");
+  await menuClick("Image", "Flip page horizontal");
   await page.waitForTimeout(400);
   assert(await inked(450, 150), "the mark crossed to the other side");
   assert(!(await inked(150, 150)), "and is not where it was");
-  await menuClick("Page", "Flip page horizontal");
+  await menuClick("Image", "Flip page horizontal");
   await page.waitForTimeout(400);
   assert(await inked(150, 150), "twice over is where it started");
 }
@@ -7512,7 +7512,7 @@ assert(
 // each press was a "Transform" in the history that changed nothing seen.
 {
   await newDocument(400, 300, "rgb");
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(200);
   const steps = () => page.locator(".history li:not(.history-start):not(.history-more) button").count();
   const before = await steps();
@@ -8867,7 +8867,7 @@ assert(
   await page.waitForTimeout(200);
   const ink = await inked();
   assert(ink > 50, `the text has ink (${ink} px)`);
-  await menuClick("Layer", "Text to shapes");
+  await menuClick("Text", "Text to shapes");
   await page.waitForTimeout(400);
   const shaped = await inked();
   assert(
@@ -9174,14 +9174,14 @@ assert(
   await page.waitForTimeout(200);
   const rows = () => page.locator(".panel ul li").count();
   assert((await rows()) === 1 && (await canvasPixel(215, 55))[3] === 0, "one square to start");
-  await menuClick("Layer", "Repeat…");
+  await menuClick("Edit", "Repeat…");
   const win = page.locator('[role="dialog"][aria-label="Repeat"]');
   await page.keyboard.press("Escape");
   await page.waitForTimeout(150);
   assert((await win.count()) === 0 && (await rows()) === 1, "Escape lays nothing");
   await page.locator(".panel ul li").first().click();
   await page.waitForTimeout(150);
-  await menuClick("Layer", "Repeat…");
+  await menuClick("Edit", "Repeat…");
   await win.locator('input[aria-label="Repeat copies"]').fill("3");
   await win.locator('input[aria-label="Repeat move across"]').fill("60");
   await win.locator("button", { hasText: "Repeat" }).click();
@@ -9941,7 +9941,7 @@ assert(
   await paint("#2255cc", 100, 80, 260, 170);
   await pickTool("Move");
   await page.keyboard.press("Escape");
-  await menuClick("Page", "Trim empty edges");
+  await menuClick("Image", "Trim empty edges");
   await page.waitForTimeout(400);
   const after = await page.locator("#engine-page").boundingBox();
   const ratio = after.width / after.height;
@@ -11443,7 +11443,7 @@ assert(
     "a level bar to turn",
   );
 
-  await menuClick("Page", "Straighten…");
+  await menuClick("Image", "Straighten…");
   await page.waitForTimeout(200);
   const dialog = page.locator('[role="dialog"][aria-label="Straighten"]');
   assert((await dialog.count()) === 1, "the Page menu offers straightening");
@@ -11511,7 +11511,7 @@ assert(
   );
 
   // Cancelled, it leaves nothing behind.
-  await menuClick("Page", "Straighten…");
+  await menuClick("Image", "Straighten…");
   await page.waitForTimeout(200);
   await setSlider("Straighten angle", -20);
   await page.waitForTimeout(300);
@@ -11528,7 +11528,7 @@ assert(
 
   // The way a horizon is actually straightened: draw along the thing
   // that ought to be level and the angle follows from it.
-  await menuClick("Page", "Straighten…");
+  await menuClick("Image", "Straighten…");
   await page.waitForTimeout(200);
   await page.click('button[aria-label="Draw a level line"]');
   await page.waitForTimeout(150);
@@ -12772,7 +12772,7 @@ assert(
   const inked = (x, y) => canvasPixel(x, y).then((px) => px[3] > 128);
 
   // Room to the right and below, anchored top left.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   await page.locator('input[aria-label="Canvas width"]').fill("800");
   await page.locator('input[aria-label="Canvas height"]').fill("600");
@@ -12794,7 +12794,7 @@ assert(
 
   // Back to the page it was, anchored the same way. The mark is off the
   // page now, so nothing of it should be on screen.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   await page.locator('input[aria-label="Canvas width"]').fill("400");
   await page.locator('input[aria-label="Canvas height"]').fill("300");
@@ -13072,7 +13072,7 @@ assert(
   };
   const wasShape = await shape();
   assert(wasShape > 1, `the page starts wider than it is tall (${wasShape})`);
-  await menuClick("Page", "Crop to selection");
+  await menuClick("Image", "Crop to selection");
   await page.waitForTimeout(500);
   const nowShape = await shape();
   assert(nowShape < 1, `and the crop leaves it taller than wide (${nowShape})`);
@@ -15079,7 +15079,7 @@ assert(
   await ap.waitForTimeout(800);
   const add = async (shape) => {
     await ap.click('.menu-label:text-is("Layer")');
-    await ap.locator('.menu-pop:not(.sub) .menu-item.has-sub:has(.menu-item-label:text-is("Add"))').hover();
+    await ap.locator('.menu-pop:not(.sub) .menu-item.has-sub:has(.menu-item-label:text-is("New"))').hover();
     await ap.locator(`.menu-pop.sub .menu-item:has(.menu-item-label:text-is("${shape}"))`).click();
     await ap.waitForTimeout(250);
   };
@@ -15281,10 +15281,10 @@ assert(
   await menuClick("Select", "Inverse");
   await page.waitForTimeout(200);
   assert(await greyed("Edit", "Fill selection"), "the page inside out picks nothing: Fill is greyed");
-  assert(await greyed("Page", "Crop to selection"), "and Crop");
+  assert(await greyed("Image", "Crop to selection"), "and Crop");
   await page.keyboard.press("Control+z");
   await page.waitForTimeout(200);
-  assert(!(await greyed("Page", "Crop to selection")), "undo gives the page back, and Crop with it");
+  assert(!(await greyed("Image", "Crop to selection")), "undo gives the page back, and Crop with it");
 }
 
 // 11b. A hand on glass: two fingers tapped undo and three redo, a
@@ -16490,7 +16490,7 @@ assert(
   await page.waitForTimeout(150);
   await pickTool("Move");
   await page.locator(".panel ul.layer-list li[data-id]").first().click();
-  await menuClick("Layer", "Repeat");
+  await menuClick("Edit", "Repeat");
   const repeat = page.locator('[role=dialog][aria-label="Repeat"]');
   await repeat.waitFor();
   const look = await repeat.evaluate((d) => {
@@ -16586,15 +16586,16 @@ assert(
   await page.keyboard.press("Escape");
 }
 
-// 9cj. The Adjust and Filter menus come in families with a line between
+// 9cj. Image › Adjustments and the Filter menu come in families with a line between
 // each, as Photoshop's and Affinity's do — eighteen rows of one mark in
 // one run had to be read top to bottom — and nothing is lost on the way.
 {
-  await page.click('.menubar button:text-is("Adjust")');
-  await page.waitForTimeout(150);
-  const adjustSeps = await page.locator(".menu-pop hr, .menu-pop .menu-sep").count();
-  const adjustRows = await page.locator(".menu-pop .menu-item").allTextContents();
-  assert(adjustSeps >= 2, `the Adjust menu is in families (${adjustSeps} lines)`);
+  await page.click('.menubar button:text-is("Image")');
+  await page.locator(".menu-item.has-sub", { hasText: /^Adjustments(?! only)/ }).hover();
+  await page.waitForSelector('.menu-pop.sub[aria-label="Adjustments"]');
+  const adjustSeps = await page.locator(".menu-pop.sub hr").count();
+  const adjustRows = await page.locator(".menu-pop.sub .menu-item").allTextContents();
+  assert(adjustSeps >= 2, `the adjustments are in families (${adjustSeps} lines)`);
   assert(
     adjustRows.some((t) => t.includes("Curves")) && adjustRows.some((t) => t.includes("Colour lookup")),
     `and still holds every adjustment (${adjustRows.length} rows)`,
@@ -18995,10 +18996,11 @@ assert(
   await page.click('button[aria-label="Zoom out"]');
   await page.waitForTimeout(300);
   assert(Number(await zoom()) < bigger, `and out again (${await zoom()})`);
+  const out = Number(await zoom());
   await page.click('button[aria-label="Fit to window"]');
   await page.waitForTimeout(300);
   assert(
-    Math.abs(Number(await zoom()) - bigger) > 1,
+    Math.abs(Number(await zoom()) - out) > 1,
     `and fitting is its own answer (${await zoom()})`,
   );
 
@@ -19143,6 +19145,8 @@ assert(
   // With nothing picked there is no edge to soften: the row, the row
   // it is behind, and the bar's button are greyed out rather than
   // answering with an alert.
+  assert((await page.locator('button[aria-label="Feather"]').count()) === 0, "with the Move tool and nothing picked the bar has no selection's buttons");
+  await pickTool("Select");
   assert(await page.locator('button[aria-label="Feather"]').isDisabled(), "with nothing picked the bar's Feather is greyed");
   await page.click('.menu-label:text-is("Select")');
   await page.waitForTimeout(150);
@@ -19222,6 +19226,7 @@ assert(
   await newDocument(600, 400, "rgb");
   await page.setViewportSize({ width: 1500, height: 900 });
   await page.waitForTimeout(300);
+  await pickTool("Select");
   for (const label of [
     "Select the whole page",
     "Inverse",
@@ -19967,24 +19972,24 @@ assert(
   const names = async () =>
     (await page.locator(".panel ul li .layer-name").allTextContents()).map((n) => n.trim());
 
-  await menuClick("Adjust", "Exposure");
-  assert((await names()).includes("Exposure"), "the Adjust menu adds an adjustment layer");
+  await menuClick("Image", "Exposure");
+  assert((await names()).includes("Exposure"), "Image › Adjustments adds an adjustment layer");
   await menuClick("Filter", "Gaussian blur");
   assert((await names()).includes("Gaussian blur"), "and the Filter menu a filter layer");
   // Neither is offered "only on" itself: an adjustment has nothing of
   // its own to be scoped to.
-  await page.click('.menu-label:text-is("Adjust")');
+  await page.click('.menu-label:text-is("Image")');
   await page.waitForTimeout(120);
   assert(
     (await page.locator('.menu-item.has-sub:has-text("Only on")').count()) === 0,
-    "an adjustment picked, the Adjust menu offers no scoping to it",
+    "an adjustment picked, the Image menu offers no scoping to it",
   );
   await page.keyboard.press("Escape");
   await page.waitForTimeout(120);
   // A shape picked, the same menu offers the list again, scoped to it.
   await page.locator('.layer-name:text-is("Rect 1")').click();
   await page.waitForTimeout(150);
-  await page.click('.menu-label:text-is("Adjust")');
+  await page.click('.menu-label:text-is("Image")');
   await page.waitForTimeout(120);
   const scoped = page.locator('.menu-item.has-sub:has-text("Only on")');
   assert((await scoped.count()) === 1, "a shape picked, it offers the list scoped to the shape");
@@ -20014,7 +20019,7 @@ assert(
   await page.waitForTimeout(120);
   const subs = await page.locator(".menu-pop:not(.sub) .menu-item.has-sub .menu-item-label").allTextContents();
   assert(
-    subs.join(",") === "Arrange,Align,Transform,Mask,Styles,Combine shapes,Path,Add,Convert",
+    subs.join(",") === "New,New adjustment layer,Arrange,Align,Transform,Mask,Styles,Combine shapes,Path",
     `the Layer menu keeps its families behind a row each (${subs.join(",")})`,
   );
   const layerRows = await page.locator(".menu-pop:not(.sub) > .menu-item .menu-item-label").allTextContents();
@@ -20041,11 +20046,11 @@ assert(
     !viewRows.some((r) => r.startsWith("Preferences") || r.startsWith("Tools")),
     `and View has none of them (${viewRows.join(" | ")})`,
   );
-  await page.hover('.menu-label:text-is("Page")');
+  await page.hover('.menu-label:text-is("Image")');
   await page.waitForTimeout(120);
   assert(
     (await page.locator('.menu-pop:not(.sub) .menu-item.has-sub:has-text("Rotate and flip")').count()) === 1,
-    "the page's turns and flips are one family on the Page menu",
+    "the page's turns and flips are one family on the Image menu",
   );
   await page.keyboard.press("Escape");
   await page.waitForTimeout(120);
@@ -20099,11 +20104,11 @@ assert(
     `bring forward lifts the picked layer one row (${before.indexOf("Rect 1")} to ${after.indexOf("Rect 1")})`,
   );
   // The press profile is the page's own, and on its menu.
-  await page.click('.menu-label:text-is("Page")');
+  await page.click('.menu-label:text-is("Image")');
   await page.waitForTimeout(120);
   assert(
     await page.isVisible("text=Load press profile…"),
-    "the press profile is on the Page menu with the page's other properties",
+    "the press profile is on the Image menu with the page's other properties",
   );
   await page.hover('.menu-label:text-is("View")');
   await page.waitForTimeout(120);
@@ -20114,7 +20119,7 @@ assert(
   await page.keyboard.press("Escape");
   await page.waitForTimeout(120);
 
-  // Nine menus and every group of buttons at once are wider than a
+  // Ten menus and every group of buttons at once are wider than a
   // laptop's window, and a bar wider than the window scrolled the whole
   // page sideways — which slid the canvas under the tool rail, where a
   // drag from the page's corner drew nothing. The bar gives things up
@@ -20154,7 +20159,7 @@ assert(
       `the buttons sit under the menus, not after Help (${Math.round(firstButton.x)},${Math.round(firstButton.y)} against ${Math.round(helpBox.x)},${Math.round(helpBox.y)})`,
     );
     assert(
-      (await page.locator(".topbar .menu-label").count()) === 9,
+      (await page.locator(".topbar .menu-label").count()) === 10,
       "with every menu on it",
     );
   }
@@ -20172,7 +20177,7 @@ assert(
   await page.mouse.move(...fat(550, 380), { steps: 4 });
   await page.mouse.up();
   await page.waitForTimeout(250);
-  await page.click('.menu-label:text-is("Adjust")');
+  await page.click('.menu-label:text-is("Image")');
   await page.waitForTimeout(120);
   await page.locator('.menu-item.has-sub:has-text("Only on")').hover();
   await page.waitForTimeout(150);
@@ -20683,8 +20688,8 @@ assert(
   await pickTool("Move");
   await page.keyboard.press("Escape");
 
-  await menuClick("Page", "Resize page…");
-  const dialog = page.locator('[role=dialog][aria-label="Resize page"]');
+  await menuClick("Image", "Image size…");
+  const dialog = page.locator('[role=dialog][aria-label="Image size"]');
   assert((await dialog.count()) === 1, "the Page menu opens the scale window");
   await page.locator('input[aria-label="Scale to width"]').fill("1200");
   await page.waitForTimeout(120);
@@ -22898,7 +22903,7 @@ assert(
   await page.waitForTimeout(200);
   const plainTop = await canvasPixel(200, 5);
   const plainBottom = await canvasPixel(200, 250);
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(300);
   await page.click('button.mask-button:text-is("Graduated")');
   await page.waitForTimeout(300);
@@ -23490,8 +23495,8 @@ assert(
   // A shape made from the menus, with no drag: Layer › Add › Rectangle
   // puts one in the middle of the view, picked.
   await page.click('.menu-label:text-is("Layer")');
-  await page.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: "Add" }).first().hover();
-  const add = page.locator('.menu-pop.sub[aria-label="Add"]');
+  await page.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: /^New(?! adj)/ }).first().hover();
+  const add = page.locator('.menu-pop.sub[aria-label="New"]');
   await add.waitFor({ timeout: 2000 });
   await add.locator(".menu-item", { hasText: "Ellipse" }).click();
   await page.waitForTimeout(300);
@@ -23779,7 +23784,7 @@ assert(
 
   // A page of nought pixels is refused before Resize can be pressed:
   // held to one, it made a one-pixel page in one step.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   const sizeWindow = page.locator('[role="dialog"][aria-label="Canvas size"]');
   await sizeWindow.locator("input").first().fill("0");
@@ -24162,7 +24167,7 @@ assert(
   await page.waitForTimeout(200);
   await rows.filter({ hasText: "Rect" }).first().click();
   await page.waitForTimeout(150);
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(300);
   const order = await names();
   assert(
@@ -24228,7 +24233,7 @@ assert(
   // An adjustment goes just above the picked layer.
   await rows.filter({ hasText: "Rect 1" }).first().click();
   await page.waitForTimeout(150);
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(300);
   const order = await names();
   assert(
@@ -24600,7 +24605,7 @@ assert(
 
 // 9do. The thirty-sixth audit's interface pass. Shift+F10 with nothing
 // picked opened nothing; the hand's cursor never showed over the page;
-// and Resize page held 0.01% to 1% on Enter.
+// and Image size held 0.01% to 1% on Enter.
 {
   const ctx = await browser.newContext({ viewport: { width: 1200, height: 800 } });
   const p = await ctx.newPage();
@@ -24618,9 +24623,9 @@ assert(
   await p.waitForTimeout(150);
   const cursor = await p.evaluate(() => getComputedStyle(document.querySelector("#engine-canvas")).cursor);
   assert(cursor === "grab", `the hand's cursor shows over the page (${cursor})`);
-  await p.click('.menu-label:text-is("Page")');
-  await p.click('.menu-pop .menu-item:has-text("Resize page")');
-  await p.waitForSelector('[role="dialog"][aria-label="Resize page"]');
+  await p.click('.menu-label:text-is("Image")');
+  await p.click('.menu-pop .menu-item:has-text("Image size")');
+  await p.waitForSelector('[role="dialog"][aria-label="Image size"]');
   const by = p.locator('input[aria-label="Scale by"]');
   await by.fill("0.5");
   await by.press("Tab");
@@ -24634,7 +24639,7 @@ assert(
   await by.press("Enter");
   await p.waitForTimeout(250);
   assert(
-    (await p.locator('[role="dialog"][aria-label="Resize page"]').count()) === 1,
+    (await p.locator('[role="dialog"][aria-label="Image size"]').count()) === 1,
     "Enter on a nought scale leaves the window as it was",
   );
   await p.keyboard.press("Escape");
@@ -24646,7 +24651,7 @@ assert(
   await ctx.close();
 }
 
-// 9dn. The thirty-fifth audit's interface pass. Resize page took a
+// 9dn. The thirty-fifth audit's interface pass. Image size took a
 // size past what a page can be, closed, and only then said no; the
 // flyout of tools put away was one row a thousand pixels long, past a
 // phone's edge; and just above a phone's width at a larger interface
@@ -24658,21 +24663,21 @@ assert(
   await p.goto("http://localhost:8123/");
   await p.waitForSelector("#engine-canvas");
   await p.waitForTimeout(1000);
-  await p.click('.menu-label:text-is("Page")');
-  await p.click('.menu-pop .menu-item:has-text("Resize page")');
-  await p.waitForSelector('[role="dialog"][aria-label="Resize page"]');
+  await p.click('.menu-label:text-is("Image")');
+  await p.click('.menu-pop .menu-item:has-text("Image size")');
+  await p.waitForSelector('[role="dialog"][aria-label="Image size"]');
   const width = p.locator('input[aria-label="Scale to width"]');
   await width.fill("100000");
   await width.press("Tab");
   await p.waitForTimeout(150);
   assert(
-    await p.locator('[role="dialog"][aria-label="Resize page"] button:text-is("Scale")').isDisabled(),
-    "Resize page puts its button out for a page past what one can be",
+    await p.locator('[role="dialog"][aria-label="Image size"] button:text-is("Scale")').isDisabled(),
+    "Image size puts its button out for a page past what one can be",
   );
   await width.press("Enter");
   await p.waitForTimeout(200);
   assert(
-    (await p.locator('[role="dialog"][aria-label="Resize page"]').count()) === 1,
+    (await p.locator('[role="dialog"][aria-label="Image size"]').count()) === 1,
     "and Enter leaves the window up with what was typed",
   );
   await ctx.close();
@@ -24765,7 +24770,7 @@ assert(
   await p.keyboard.press("F10");
   for (let i = 0; i < 10; i++) {
     const label = await p.evaluate(() => document.activeElement?.textContent ?? "");
-    if (label.trim() === "Page") break;
+    if (label.trim() === "Image") break;
     await p.keyboard.press("ArrowRight");
   }
   await p.keyboard.press("ArrowDown");
@@ -25630,7 +25635,7 @@ assert(
   // as its Cancel would, and the page is the size it was.
   const pageW = async () => (await c.locator("#engine-page").boundingBox()).width;
   const wasW = await pageW();
-  await c.click('.menu-label:text-is("Page")');
+  await c.click('.menu-label:text-is("Image")');
   await c.waitForTimeout(100);
   await c.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await c.waitForTimeout(300);
@@ -25649,7 +25654,7 @@ assert(
   );
   // A drag with the Move tool beside it lets it go as well, rather than
   // being folded into the turn.
-  await c.click('.menu-label:text-is("Page")');
+  await c.click('.menu-label:text-is("Image")');
   await c.waitForTimeout(100);
   await c.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await c.waitForTimeout(300);
@@ -25689,7 +25694,7 @@ assert(
   // well let go of kept the turn, and Cancel then undid nothing.
   await c.click(`.panel ul li .layer-name >> nth=0`);
   await c.waitForTimeout(200);
-  await c.click('.menu-label:text-is("Page")');
+  await c.click('.menu-label:text-is("Image")');
   await c.waitForTimeout(100);
   await c.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await c.waitForTimeout(300);
@@ -25777,7 +25782,7 @@ assert(
   assert((await x.inputValue()) === wasX, `X refuses a number past any page (${await x.inputValue()})`);
   // Straighten: 60 typed and Enter applies 45, the most it takes.
   const history = () => p.locator(".history li").allTextContents();
-  await p.click('.menu-label:text-is("Page")');
+  await p.click('.menu-label:text-is("Image")');
   await p.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await p.waitForTimeout(300);
   const deg = p.locator('input[aria-label="Straighten degrees"]');
@@ -25791,7 +25796,7 @@ assert(
   // Escape in its box cancels it.
   const pageW = async () => (await p.locator("#engine-page").boundingBox()).width;
   const wasW = await pageW();
-  await p.click('.menu-label:text-is("Page")');
+  await p.click('.menu-label:text-is("Image")');
   await p.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await p.waitForTimeout(300);
   await deg.fill("12");
@@ -25806,7 +25811,7 @@ assert(
   );
   // A press outside it lets it go before anything is worked out from the
   // turned page: a layer flipped from the menu stays upright.
-  await p.click('.menu-label:text-is("Page")');
+  await p.click('.menu-label:text-is("Image")');
   await p.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
   await p.waitForTimeout(300);
   await deg.fill("10");
@@ -25970,8 +25975,8 @@ assert(
   assert((await steps()) === typed + 1, "the number typed is taken before the press picks elsewhere");
   // A frame from the menus.
   await p.click('.menu-label:text-is("Layer")');
-  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: "Add" }).first().hover();
-  const add = p.locator('.menu-pop.sub[aria-label="Add"]');
+  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: /^New(?! adj)/ }).first().hover();
+  const add = p.locator('.menu-pop.sub[aria-label="New"]');
   await add.waitFor({ timeout: 2000 });
   await add.locator(".menu-item", { hasText: "Frame" }).click();
   await p.waitForTimeout(300);
@@ -26273,7 +26278,7 @@ assert(
 
   await page.waitForTimeout(500);
   await newDocument(300, 200, "rgb");
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(700);
   assert(
     (await page.locator(".panel ul li").count()) === 1 && (await page.locator(".panel ul li img").count()) === 0,
@@ -26460,7 +26465,7 @@ assert(
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
 
-  await menuClick("Adjust", "Curves");
+  await menuClick("Image", "Curves");
   await page.waitForTimeout(300);
   const graph = page.locator("svg.curve-editor");
   await graph.scrollIntoViewIfNeeded();
@@ -27512,7 +27517,7 @@ assert(
   assert(Math.abs(double - single) < 4, `the first line's middle stays by its letters (${single}, then ${double})`);
   await page.keyboard.press("Escape");
   // A Levels point dragged is one step, which one Undo takes back.
-  await menuClick("Adjust", "Levels");
+  await menuClick("Image", "Levels");
   await page.waitForTimeout(300);
   const black = page.locator('input[type="range"][aria-label="Input black"]');
   await black.scrollIntoViewIfNeeded();
@@ -28360,7 +28365,7 @@ assert(
   assert((await names()).length === all - 2, `Delete with two picked takes both (${all} to ${(await names()).length})`);
 
   // Typed with both marks.
-  await row2("Page", null, "Canvas size…");
+  await row2("Image", null, "Canvas size…");
   const wide = p.locator('input[aria-label="Canvas width"]');
   await wide.click();
   await p.keyboard.press("Control+a");
@@ -28996,7 +29001,7 @@ assert(
   await p.keyboard.press("p");
   await p.mouse.click(g.x + 200, g.y + 160);
   await p.mouse.click(g.x + 280, g.y + 190);
-  await menu("Layer", "Add", "Text");
+  await menu("Layer", "New", "Text");
   await p.waitForTimeout(250);
   await p.keyboard.type("Hello");
   await p.keyboard.press("Escape");
@@ -29048,7 +29053,7 @@ assert(
   // "Acme-Regular" made bold is "Acme-Bold", not itself thickened.
   const { readFileSync } = await import("node:fs");
   await p.keyboard.press("Escape");
-  await menu("Layer", "Add", "Text");
+  await menu("Layer", "New", "Text");
   await p.keyboard.type("Hamburg");
   await p.keyboard.press("Escape");
   const add = async (name, file) => {
@@ -29650,7 +29655,7 @@ assert(
   // The Trace window's picture keeps off its sliders in a low window.
   await p.locator(".layer-list li", { hasText: "stroke.png" }).first().click();
   await p.click('.menu-label:text-is("Layer")');
-  await p.locator(".menu-item:visible", { hasText: "Convert" }).first().click();
+  await p.locator(".menu-item:visible", { hasText: /^Path/ }).first().click();
   await p.locator(".menu-item:visible", { hasText: "Picture to shapes…" }).first().click();
   await p.waitForSelector(".trace-preview img", { timeout: 8000 });
   await p.setViewportSize({ width: 844, height: 390 });
@@ -29907,7 +29912,7 @@ assert(
   });
   assert(kept[1] === true, `a layer duplicated leaves the row the keys are on in sight (${last}, ${kept})`);
 
-  await menu("Page", "Straighten");
+  await menu("Image", "Straighten");
   await p.locator('input[aria-label="Straighten angle"]').focus();
   for (let k = 0; k < 5; k++) await p.keyboard.press("ArrowRight");
   await p.keyboard.press("Enter");
@@ -30414,7 +30419,7 @@ assert(
   await alone.locator("button").click();
   assert(/^Only .+ is shown/.test(says) && (await alone.count()) === 0, `a layer on its own is said to be (${says})`);
   // A number begun and rubbed out is not one.
-  await menuClick("Page", "Resize page…");
+  await menuClick("Image", "Image size…");
   const wide = page.locator('[role=dialog] [aria-label="Scale to width"]');
   await wide.click();
   for (const k of ["Control+a", "5", "Backspace"]) await page.keyboard.press(k);
@@ -30422,7 +30427,7 @@ assert(
   await page.keyboard.press("Escape");
   assert(out, "a digit typed and rubbed out leaves the size as it was");
   // Enter after a level line is the window's.
-  await menuClick("Page", "Straighten…");
+  await menuClick("Image", "Straighten…");
   await page.locator('button[aria-label="Draw a level line"]').click();
   await drag([100, 200], [500, 230]);
   await page.keyboard.press("Enter");
@@ -30880,7 +30885,7 @@ assert(
   const zoom = () => p.locator("#engine-page").evaluate((el) => el.getBoundingClientRect().width);
   const was = await zoom();
   await p.keyboard.press("Escape");
-  await row("Page", "Canvas size…");
+  await row("Image", "Canvas size…");
   await p.waitForTimeout(250);
   await p.locator('input[aria-label="Canvas width"]').fill("8000");
   await p.locator('input[aria-label="Canvas height"]').fill("6000");
@@ -31232,7 +31237,8 @@ assert(
   const inside = await rows();
   assert(inside.length === 2 && inside[1].startsWith("2 Rect"), `a rectangle drawn in a frame is in it (${inside})`);
   // An adjustment in the frame, cut and pasted.
-  await p.click('.menu-label:text-is("Adjust")');
+  await p.click('.menu-label:text-is("Image")');
+  await p.locator(".menu-item.has-sub", { hasText: /^Adjustments(?! only)/ }).hover();
   await p.locator(".menu-pop .menu-item", { hasText: /^Exposure/ }).first().click();
   await p.waitForTimeout(250);
   const added = await rows();
@@ -31374,7 +31380,8 @@ assert(
   await p.keyboard.press("Control+z");
   await p.locator('input[aria-label="Mask moves with the layer"]').check();
   // An adjustment grouped alone is asked about, and goes in with what is under it.
-  await p.click('.menu-label:text-is("Adjust")');
+  await p.click('.menu-label:text-is("Image")');
+  await p.locator(".menu-item.has-sub", { hasText: /^Adjustments(?! only)/ }).hover();
   await p.locator(".menu-pop .menu-item", { hasText: /^Invert/ }).first().click();
   await p.waitForTimeout(250);
   const inverted = await colour([0.65, 0.25]);
@@ -31883,7 +31890,8 @@ assert(
   });
   assert(inked > 60, `a diagram's label is the words it says (${inked} dark)`);
   // Dodged twice over, it is dodged twice, and no paint is laid on it.
-  await p.locator('.menubar button:has-text("Adjust")').click();
+  await p.locator('.menubar button:has-text("Image")').click();
+  await p.locator(".menu-item.has-sub", { hasText: /^Adjustments(?! only)/ }).hover();
   await p.locator('.menu-item:has-text("Dodge")').first().click();
   await p.waitForTimeout(300);
   const names = async () => (await p.locator(".layer-list li[data-id] .layer-name").allTextContents()).join();
@@ -32002,7 +32010,7 @@ assert(
   await setColor("Fill colour", "#808080");
   await pickTool("Rect");
   await drag([0, 0], [600, 400]);
-  await menuClick("Adjust", "Levels");
+  await menuClick("Image", "Levels");
   await page.waitForTimeout(300);
   await setSlider("Input black", 0.2);
   await page.waitForTimeout(300);
@@ -32159,7 +32167,7 @@ assert(
   await pickTool("Rect");
   await drag([0, 0], [600, 400]);
   await page.keyboard.press("Escape");
-  await menuClick("Adjust", "Invert");
+  await menuClick("Image", "Invert");
   await page.waitForTimeout(300);
   await page.locator('select[aria-label="Blend mode"]').selectOption("Multiply");
   await page.waitForTimeout(300);
@@ -32218,7 +32226,7 @@ assert(
   // An undo of a resize puts the resolution back with the size.
   const facts = () => page.locator(".doc-facts").innerText();
   const before = await facts();
-  await menuClick("Page", "Resize page…");
+  await menuClick("Image", "Image size…");
   await page.locator('input[aria-label="Page resolution"]').fill("300");
   await page.locator('input[aria-label="Scale by"]').fill("50");
   await page.waitForTimeout(150);
@@ -32409,7 +32417,7 @@ assert(
 
   // Many photographs at once, with the page's adjustments laid on each.
   await newDocument(600, 400, "rgb");
-  await menuClick("Adjust", "Invert");
+  await menuClick("Image", "Invert");
   await page.waitForTimeout(300);
   await page.setInputFiles('input[aria-label="Photographs to export"]', [
     { name: "a.png", mimeType: "image/png", buffer: Buffer.from(await png(255, 255, 255, 80, 60)) },
@@ -32491,7 +32499,7 @@ assert(
   await page.waitForTimeout(500);
   const b = await page.locator("#engine-page").boundingBox();
   const s = b.width / 600;
-  await menuClick("Adjust", "Fix red eyes…");
+  await menuClick("Image", "Fix red eyes…");
   await page.waitForTimeout(200);
   assert((await page.locator('[role="status"][aria-label="Red eye"]').count()) === 1, "Fix red eyes asks for each eye");
   for (const cx of [204, 404]) {
@@ -32675,7 +32683,7 @@ assert(
   });
   await page.setInputFiles('input[accept^="image/*,"]', { name: "wall.png", mimeType: "image/png", buffer: Buffer.from(grey) });
   await page.waitForTimeout(500);
-  await menuClick("Adjust", "Invert");
+  await menuClick("Image", "Invert");
   await page.waitForTimeout(300);
   await pickTool("Paint");
   await page.mouse.move(...at(200, 200));
@@ -32863,7 +32871,7 @@ assert(
   await page.mouse.move(...at(250, 240), { steps: 4 });
   await page.mouse.up();
   await page.waitForTimeout(200);
-  await menuClick("Adjust", "Invert");
+  await menuClick("Image", "Invert");
   await page.waitForTimeout(300);
   assert((await page.locator(".ants").count()) === 0, "an adjustment made of a region lets the region go");
   await page.locator(".layer-list .layer-name", { hasText: "Rect" }).click();
@@ -33640,7 +33648,7 @@ assert(
   await page.mouse.down();
   await page.mouse.move(c.x + 120, c.y + 90, { steps: 4 });
   await page.mouse.up();
-  await menuClick("Page", "Add a page");
+  await menuClick("Image", "Add a page");
   await page.waitForTimeout(500);
   const rows = page.locator(".layer-list .layer-name");
   const list = await rows.allTextContents();
@@ -33758,12 +33766,12 @@ assert(
   assert(wrapped[3] > line[3] * 1.8, `and wraps (${wrapped})`);
 
   // A page added, and a PDF of both.
-  await menuClick("Adjust", "Exposure");
+  await menuClick("Image", "Exposure");
   await page.waitForTimeout(300);
   await page.keyboard.press("Control+[");
   await page.waitForTimeout(300);
   assert((await page.locator(".layer-list .layer-name").allTextContents()).join() === "Text 1,Exposure", "words over an adjustment");
-  await menuClick("Page", "Add a page");
+  await menuClick("Image", "Add a page");
   await page.waitForTimeout(400);
   await menuClick("File", "Export…");
   await page.waitForTimeout(400);
@@ -33802,8 +33810,8 @@ assert(
     }
     return out;
   };
-  await menuClick("Page", "Add a page");
-  await menuClick("Page", "Add a page");
+  await menuClick("Image", "Add a page");
+  await menuClick("Image", "Add a page");
   await page.waitForTimeout(300);
   assert(JSON.stringify(await pages()) === JSON.stringify([["Page 1", 0, 0, 400, 300], ["Page 2", 420, 0, 400, 300], ["Page 3", 840, 0, 400, 300]]), `three pages in a row (${JSON.stringify(await pages())})`);
   assert(await page.locator("#engine-page.boards").count(), "on a desk that is not paper");
@@ -33813,7 +33821,7 @@ assert(
   await page.keyboard.type("Cover");
   await page.keyboard.press("Enter");
   await page.waitForTimeout(200);
-  await menuClick("Page", "Move page later");
+  await menuClick("Image", "Move page later");
   await page.waitForTimeout(300);
   assert((await pages()).map((p) => p[0]).join() === "Page 1,Cover,Page 3", `moved, and the others numbered as they come (${JSON.stringify(await pages())})`);
   // By its row: up in the list is later in the pages.
@@ -33927,8 +33935,8 @@ assert(
   await page.mouse.down();
   await page.mouse.move(r.x + 120, r.y + 90, { steps: 4 });
   await page.mouse.up();
-  await menuClick("Page", "Add a page");
-  await menuClick("Page", "Add a page");
+  await menuClick("Image", "Add a page");
+  await menuClick("Image", "Add a page");
   await page.waitForTimeout(300);
   const rows = page.locator(".layer-list .layer-name");
   const row = (name) => rows.filter({ hasText: new RegExp(`^${name}$`) });
@@ -34014,12 +34022,12 @@ assert(
 // picture. A path made a selection is as smooth as the path.
 {
   await newDocument(400, 300, "rgb");
-  await menuClick("Page", "Add a page");
-  await menuClick("Page", "Number the pages");
+  await menuClick("Image", "Add a page");
+  await menuClick("Image", "Number the pages");
   await page.waitForTimeout(200);
-  await menuClick("Page", "Duplicate page");
+  await menuClick("Image", "Duplicate page");
   await page.waitForTimeout(300);
-  await menuClick("Page", "Move page earlier");
+  await menuClick("Image", "Move page earlier");
   await page.waitForTimeout(300);
   const rows = page.locator(".layer-list li[data-id]");
   const said = [];
@@ -35151,12 +35159,12 @@ assert(
   await p.keyboard.press("Escape");
 
   // A print's size for the page, in millimetres, and at another resolution.
-  await row("Page", "Resize page");
+  await row("Image", "Image size");
   await p.selectOption('select[aria-label="Page units"]', "mm");
   await p.locator('input[aria-label="Scale to width"]').fill("180");
   await p.locator('input[aria-label="Page resolution"]').fill("300");
   await p.waitForTimeout(150);
-  const print = await p.locator('[aria-label="Resize page"] .print-size').innerText();
+  const print = await p.locator('[aria-label="Image size"] .print-size').innerText();
   assert(/^2,12\d /.test(print) && / 180(\.\d+)? × /.test(print), `a page is resized to millimetres, and stays that at another resolution (${print})`);
   await p.keyboard.press("Escape");
   await ctx.close();
@@ -35730,6 +35738,8 @@ assert(
   const said = [];
   p.on("dialog", (d) => (said.push(d.message()), d.accept()));
   await p.addInitScript(() => {
+    // A Mac, whose menus are on the system's bar.
+    Object.defineProperty(navigator, "platform", { get: () => "MacIntel" });
     const kept = JSON.parse(localStorage.getItem("test:fs") ?? "{}");
     const shell = { fs: new Map(Object.entries(kept)), rows: new Map(), writes: 0, built: 0, save: [] };
     window.__shell = shell;
@@ -35746,6 +35756,7 @@ assert(
           case "plugin:menu|new":
             shell.rows.set(next, { id: args.options?.id, run: args.handler });
             if (args.kind === "Menu") shell.built += 1;
+            if (args.kind === "Submenu" && args.options?.text === "Window") shell.windows = (shell.windows ?? 0) + 1;
             return [next++, String(args.options?.id ?? next)];
           case "plugin:menu|set_as_app_menu":
             return null;
@@ -35791,14 +35802,17 @@ assert(
   const layers = () => p.locator(".panel ul li .layer-name").count();
   for (const x of [40, 120, 200]) await draw(x);
   for (let i = 0; i < 3; i++) {
-    await p.keyboard.press("Control+a");
+    await p.keyboard.press("Meta+a");
     await p.waitForTimeout(200);
     await p.keyboard.press("Escape");
     await p.waitForTimeout(200);
   }
   const [live, built] = [await rows(), await p.evaluate(() => window.__shell.built)];
+  const windows = await p.evaluate(() => window.__shell.windows);
+  assert(windows === built, `a Mac's bar has one Window menu (${windows} in ${built} bars)`);
+  assert((await p.locator(".menubar, .window-buttons").count()) === 0, "and the page draws neither menus nor the window's buttons there");
   assert(built > 2 && live < 400, `one menu's rows are kept and no older ones (${live} after ${built} menus)`);
-  await p.keyboard.press("Control+Shift+e");
+  await p.keyboard.press("Meta+Shift+e");
   await p.waitForSelector(".modal-scrim");
   await choose("undo");
   await p.waitForTimeout(200);
@@ -35810,18 +35824,18 @@ assert(
   assert((await layers()) === 2, "and undoes once it is closed");
 
   await p.evaluate(() => window.__shell.save.push("/home/me/card.chitra"));
-  await p.keyboard.press("Control+s");
+  await p.keyboard.press("Meta+s");
   await p.waitForTimeout(500);
   await draw(300);
   await p.evaluate(() => window.__shell.put("/home/me/card.chitra", null));
-  await p.keyboard.press("Control+s");
+  await p.keyboard.press("Meta+s");
   await p.waitForTimeout(500);
   assert(
     said.some((m) => m.includes("no longer where it was")) && (await p.evaluate(() => window.__shell.fs.size)) === 0,
     `a file moved away is not made again in silence (${said})`,
   );
   await p.evaluate(() => window.__shell.save.push("/home/me/card 2.chitra"));
-  await p.keyboard.press("Control+s");
+  await p.keyboard.press("Meta+s");
   await p.waitForTimeout(500);
   assert((await p.evaluate(() => [...window.__shell.fs.keys()].join())) === "/home/me/card 2.chitra", "and the next Save asks where");
 
@@ -35832,10 +35846,123 @@ assert(
   await p.getByRole("button", { name: "Restore", exact: true }).click();
   await p.waitForTimeout(900);
   await p.evaluate(() => window.__shell.put("/home/me/card 2.chitra", 5));
-  await p.keyboard.press("Control+s");
+  await p.keyboard.press("Meta+s");
   await p.waitForTimeout(500);
   const question = await p.locator(".modal.ask p").textContent().catch(() => "");
   assert(/has been changed by another program/.test(question), `brought back, it asks before it writes over another's work (${question})`);
+  await ctx.close();
+}
+
+// 9hj. The top of the window: the menus in its title bar with the document's
+// name, as Photoshop has them, the tool's options in one place under them, and
+// in the desktop app on Windows and Linux the window's own buttons there too.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1400, height: 900 } });
+  const p = await ctx.newPage();
+  p.on("dialog", (d) => d.accept());
+  await p.addInitScript(() => {
+    const told = (window.__told = []);
+    let next = 1;
+    let filled = false;
+    const resized = [];
+    window.__TAURI_EVENT_PLUGIN_INTERNALS__ = { unregisterListener() {} };
+    window.__TAURI_INTERNALS__ = {
+      metadata: { currentWindow: { label: "main" }, currentWebview: { label: "main", windowLabel: "main" } },
+      transformCallback: (f) => ((window[`_cb${next}`] = f), next++),
+      unregisterCallback() {},
+      invoke: async (cmd, args) => {
+        told.push(cmd);
+        if (cmd === "opened_files") return [];
+        if (cmd === "plugin:event|listen" && args.event === "tauri://resize") resized.push(args.handler);
+        if (cmd === "plugin:window|is_maximized") return filled;
+        if (cmd === "plugin:window|toggle_maximize") {
+          filled = !filled;
+          for (const id of resized) window[`_cb${id}`]({ event: "tauri://resize", id, payload: { width: 1, height: 1 } });
+        }
+        return cmd === "plugin:event|listen" ? next++ : null;
+      },
+    };
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(1000);
+  const told = (cmd) => p.evaluate((c) => window.__told.filter((t) => t === c).length, cmd);
+  const bar = await p.locator(".topbar-menus").boundingBox();
+  const title = await p.locator(".doc-name").boundingBox();
+  const close = await p.locator('.window-buttons button[aria-label="Close"]').boundingBox();
+  assert(
+    bar.y === 0 && (await p.locator(".menubar .menu-label").count()) === 10 && title.y + title.height <= bar.y + bar.height,
+    "the menus and the document's name are the window's first row",
+  );
+  assert(Math.round(close.x + close.width) === 1400 && close.y === 0 && close.height >= bar.height - 1, `Close is in the window's corner (${JSON.stringify(close)})`);
+  assert((await told("plugin:menu|new")) === 0, "and the system's bar is given no menus of its own");
+  assert(
+    (await p.locator(".topbar-menus").getAttribute("data-tauri-drag-region")) === "" &&
+      (await p.locator(".doc-title").getAttribute("data-tauri-drag-region")) === "",
+    "the row carries the window",
+  );
+  await p.click('.window-buttons button[aria-label="Minimise"]');
+  await p.click('.window-buttons button[aria-label="Maximise"]');
+  await p.waitForSelector('.window-buttons button[aria-label="Restore"]');
+  assert((await told("plugin:window|minimize")) === 1 && (await told("plugin:window|toggle_maximize")) === 1, "its buttons are the window's");
+  await p.click('.menu-label:text-is("File")');
+  await p.locator(".menu-pop .menu-item", { hasText: /^Exit/ }).click();
+  await p.waitForTimeout(200);
+  assert((await told("plugin:window|close")) === 1, "File › Exit closes it");
+
+  // The tool's options are always in the one place, and the page stays put.
+  const where = async () => JSON.stringify(await p.locator("#engine-page").boundingBox());
+  const was = await where();
+  const options = p.locator('.topbar-tools .tool-options[aria-label="Tool options"]');
+  for (const [key, name, holds] of [["v", "Move", 0], ["n", "Paint", 1], ["c", "Crop", 1], ["r", "Rect", 0]]) {
+    await p.keyboard.press(key);
+    await p.waitForTimeout(120);
+    const named = (await options.locator(".tool-name").textContent()).trim();
+    assert(named === name && (await options.locator("input, select").count()) >= holds, `the bar says what the ${name} tool takes (${named})`);
+    assert((await where()) === was && (await p.locator(".canvas-host .tool-options").count()) === 0, `${name} in hand moves no canvas`);
+  }
+
+  // Text: Bold for the words picked as they are typed, and greyed for a shape.
+  const box = await p.locator("#engine-page").boundingBox();
+  const textRow = async (name) => {
+    await p.click('.menu-label:text-is("Text")');
+    return p.locator(".menu-pop .menu-item", { hasText: name }).first();
+  };
+  await p.keyboard.press("r");
+  await p.mouse.move(box.x + 40, box.y + 300);
+  await p.mouse.down();
+  await p.mouse.move(box.x + 140, box.y + 380, { steps: 4 });
+  await p.mouse.up();
+  await p.waitForTimeout(250);
+  assert(await (await textRow(/^Bold/)).isDisabled(), "Text › Bold is greyed for a shape");
+  await p.keyboard.press("Escape");
+  await p.keyboard.press("t");
+  await p.mouse.click(box.x + 60, box.y + 60);
+  await p.waitForSelector("textarea.inline-text");
+  await p.keyboard.press("Control+a");
+  await p.keyboard.type("plain bold");
+  for (let i = 0; i < 4; i++) await p.keyboard.press("Shift+ArrowLeft");
+  await (await textRow(/^Bold/)).click();
+  await p.waitForTimeout(300);
+  assert((await p.locator("textarea.inline-text").count()) === 1, "a style from the Text menu leaves the words being typed");
+  const pressed = () => p.locator('.layer-props button[aria-label="Bold"]').getAttribute("aria-pressed");
+  const four = await pressed();
+  await p.evaluate(() => document.querySelector("textarea.inline-text").setSelectionRange(0, 5));
+  await p.waitForTimeout(200);
+  assert(four === "true" && (await pressed()) === "false", `and is the picked words' alone (${four}, ${await pressed()})`);
+  await p.keyboard.press("Escape");
+
+  // Window: the panel put away is brought back, with the part asked for.
+  const windowRow = async (name) => {
+    await p.click('.menu-label:text-is("Window")');
+    await p.locator(".menu-pop .menu-item", { hasText: name }).first().click();
+    await p.waitForTimeout(600);
+  };
+  await windowRow(/^Hide tools and panel/);
+  assert(!(await p.locator("aside.panel").isVisible()), "Window › Hide tools and panel puts them away");
+  await windowRow(/^History/);
+  const seen = await p.locator("aside.panel .history h2").boundingBox();
+  assert(seen && seen.y > 60 && seen.y < 880, `Window › History brings the panel back at its steps (${seen?.y})`);
   await ctx.close();
 }
 
@@ -35970,7 +36097,7 @@ assert(
   // A layer picked on the canvas has its row brought into sight: forty
   // copies of the top square, so the lower one's row is far down.
   await p.locator(".panel ul li .layer-name").first().click();
-  await p.click('.menu-label:text-is("Layer")');
+  await p.click('.menu-label:text-is("Edit")');
   await p.locator(".menu-pop .menu-item", { hasText: /^Repeat/ }).first().click();
   await p.waitForTimeout(300);
   const win = p.locator('[role="dialog"][aria-label="Repeat"]');
@@ -36013,8 +36140,8 @@ assert(
   await p.waitForSelector("#engine-canvas");
   await p.waitForTimeout(1200);
   await p.click('.menu-label:text-is("Layer")');
-  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: "Add" }).first().hover();
-  const addText = p.locator('.menu-pop.sub[aria-label="Add"] .menu-item', { hasText: "Text" }).first();
+  await p.locator('.menu-pop:not(.sub) .menu-item.has-sub', { hasText: /^New(?! adj)/ }).first().hover();
+  const addText = p.locator('.menu-pop.sub[aria-label="New"] .menu-item', { hasText: "Text" }).first();
   await addText.waitFor({ timeout: 2000 });
   await addText.click();
   await p.waitForTimeout(400);
@@ -36054,7 +36181,7 @@ assert(
   await p.mouse.up();
   await p.waitForTimeout(300);
   const straighten = async (deg) => {
-    await p.click('.menu-label:text-is("Page")');
+    await p.click('.menu-label:text-is("Image")');
     await p.locator(".menu-pop .menu-item", { hasText: "Straighten" }).first().click();
     await p.waitForTimeout(300);
     const box = p.locator('input[aria-label="Straighten degrees"]');
@@ -36197,7 +36324,7 @@ assert(
   }
   await page.keyboard.press("Escape");
   // A smaller page from the top left leaves "far" past its edge.
-  await menuClick("Page", "Canvas size…");
+  await menuClick("Image", "Canvas size…");
   await page.waitForTimeout(200);
   await page.locator('input[aria-label="Canvas width"]').fill("200");
   await page.locator('input[aria-label="Canvas height"]').fill("150");

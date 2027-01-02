@@ -3591,7 +3591,7 @@ impl Effect {
     /// The longest blur, border, bevel or softening an effect is drawn
     /// with on the way in from a file. Far past what the panel offers on
     /// purpose: the editor's own steps carry an effect's lengths past it
-    /// — Resize page to 400% makes a shadow's blur of 40 one of 160, and
+    /// — Image size to 400% makes a shadow's blur of 40 one of 160, and
     /// again one of 640 — and a file the editor wrote has to open as it
     /// was saved. Held at a hundred, such a file reopened with its
     /// shadows a third as soft. What this holds is only a damaged file's

@@ -321,7 +321,7 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
           // one came after as a stray preview of its own.
           const text = e.currentTarget.value;
           // Below the least the box takes, Enter does nothing at all: held
-          // up to it and acted on, a nought typed into Resize page's scale
+          // up to it and acted on, a nought typed into Image size's scale
           // made the page one pixel square, and a Long edge of 5 wrote a
           // picture 16 wide — neither of them what the window showed,
           // which had put its button out. Leaving the box still holds it

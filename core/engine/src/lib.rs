@@ -24199,7 +24199,7 @@ impl Session {
             }
             if self.doc.cmyk_profile_bytes() != Some(&inks.icc[..]) {
                 self.import_notes.push(
-                    "it is in CMYK, for a press this document has not got the profile of: with the same profile put in (Page › Load press profile), a PDF writes its inks as they came".into(),
+                    "it is in CMYK, for a press this document has not got the profile of: with the same profile put in (Image › Load press profile), a PDF writes its inks as they came".into(),
                 );
             }
         }
@@ -25015,7 +25015,7 @@ impl Session {
         match cmds.len() {
             0 => Ok(()),
             1 => self.apply(cmds.remove(0)),
-            _ => self.apply_labeled(Command::Batch(cmds), Some("Resize page".into())),
+            _ => self.apply_labeled(Command::Batch(cmds), Some("Image size".into())),
         }
     }
 
@@ -60327,7 +60327,7 @@ mod tests {
         assert!(reopened.is_ok(), "and the file opens again");
     }
 
-    /// Resize page undone puts every effect back as it was, however many
+    /// Image size undone puts every effect back as it was, however many
     /// times it is done and undone: on a page whose new size is rounded,
     /// the two ways scale differently, and a shadow grew a third of a
     /// percent each round trip.
@@ -60812,7 +60812,7 @@ mod tests {
     }
 
     /// What the editor itself makes of an effect opens again as it was
-    /// saved: a shadow scaled by Resize page past the panel's reach, a
+    /// saved: a shadow scaled by Image size past the panel's reach, a
     /// bevel lit from a direction longer than one by an ungrouping. The
     /// holding meant for damaged files changed both.
     #[test]

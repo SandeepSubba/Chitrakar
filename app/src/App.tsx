@@ -12,6 +12,7 @@ import {
   type MenuEntry,
   type MenuSpec,
 } from "./nativeMenu";
+import { drawsTitleBar, menusOnTheSystem, watchMaximized, windowDo } from "./titleBar";
 import { styledFromHtml, wordsAsHtml, wordsFromHtml } from "./pastedText";
 import { partMadeAside } from "./pngMaker";
 import { caretAt, indexAt, lineEnd, lineOf, lineStep, paragraphAt, pickBoxes, readCaretLines, wordAt, type CaretLine } from "./caretLines";
@@ -58,6 +59,7 @@ import {
   RAIL,
   SELECT_TOOLS,
   SHAPE_TOOLS,
+  TOOL_ABOUT,
   TOOL_ICONS,
   TOOLS,
   boundKeys,
@@ -1706,7 +1708,7 @@ const emptied = new WeakSet<WasmSession>();
  * kept, and whether there was one. */
 let takeBackPreview: () => boolean = () => false;
 
-/** A slider stretched to take a value past its ends — a blur Resize page
+/** A slider stretched to take a value past its ends — a blur Image size
  * carried to 160 — so a nudge moves it a step from where it is rather
  * than back to the end. The stretch holds while the slider is being
  * dragged: taken from the value alone, the end came back to 50 the
@@ -3584,6 +3586,8 @@ const COLOUR_BANDS: [string, string][] = [
 /** Where the layout stops having room for the panel beside the canvas.
  * The stylesheet asks the same question, in the same words. */
 const NARROW = "(max-width: 900px)";
+/** The panel's width until somebody drags its edge. */
+const PANEL_USUAL = 240;
 /** A phone, upright or on its side: too narrow for the menus in a row,
  * or too short for two rows of bar over the canvas. The stylesheet's
  * own query, word for word, so the two cannot disagree. */
@@ -4125,16 +4129,17 @@ function keyableRows(menus: MenuSpec[]): { id: string; path: string; label: stri
   return out;
 }
 
-/** Which menu is open, and what the eight of them are called. */
+/** Which menu is open, and what they are called. */
 type MenuId =
   | "file"
   | "edit"
-  | "select"
+  | "image"
   | "layer"
-  | "adjust"
+  | "text"
+  | "select"
   | "filter"
-  | "page"
   | "view"
+  | "window"
   | "help";
 
 export function App() {
@@ -4518,6 +4523,14 @@ export function App() {
     say();
     return () => mq.removeEventListener("change", say);
   }, []);
+  /** Whether the system's own bar has the menus (a Mac's), and would take
+   * them; whether the page draws the window's title bar; and whether that
+   * window fills the screen. */
+  const [nativeMenuFailed, setNativeMenuFailed] = useState(false);
+  const menusHere = !menusOnTheSystem() || nativeMenuFailed;
+  const ownTitleBar = drawsTitleBar();
+  const [maximized, setMaximized] = useState(false);
+  useEffect(() => (ownTitleBar ? watchMaximized(setMaximized) : undefined), [ownTitleBar]);
   /** Whether the window is a phone's, upright or on its side, where the
    * menus fold into one drawer and the bar is one row. */
   const [compact, setCompact] = useState(() => window.matchMedia(COMPACT).matches);
@@ -4528,6 +4541,8 @@ export function App() {
     say();
     return () => mq.removeEventListener("change", say);
   }, []);
+  /** Whether the bar under the menus has room for the tool's options. */
+  const docked = !narrow && !compact;
   /** The tool rail, which on a phone lies along the bottom and scrolls. */
   const railRef = useRef<HTMLElement>(null);
   /** The drawer the menus fold into on a phone, open. */
@@ -4610,7 +4625,7 @@ export function App() {
     } catch {
       /* nothing kept: the default */
     }
-    return Number.isFinite(kept) && kept >= 180 ? Math.min(kept, 560) : 240;
+    return Number.isFinite(kept) && kept >= 180 ? Math.min(kept, 560) : PANEL_USUAL;
   });
   useEffect(() => {
     try {
@@ -16086,7 +16101,7 @@ export function App() {
   inlineMenuRow = (row) => {
     const box = inlineRef.current;
     if (!menuHeld.current || !box) return;
-    if (row && !["cut", "copy", "paste", "delete", "undo", "redo"].includes(row)) {
+    if (row && !["cut", "copy", "paste", "delete", "undo", "redo", "bold", "italic", "underline"].includes(row)) {
       menuHeld.current = false;
       closeInlineRef.current(true);
       return;
@@ -16104,6 +16119,18 @@ export function App() {
   useEffect(() => {
     if (inlineText && selected !== inlineText.id) closeInlineText(true);
   }, [selected]);
+
+  /** The panel brought out with one of its parts in sight, for the Window
+   * menu. */
+  const showPanelAt = (part: string) => {
+    setPanelOpen(true);
+    setPanelsAway(false);
+    requestAnimationFrame(() =>
+      requestAnimationFrame(() =>
+        document.querySelector(`aside.panel ${part}`)?.scrollIntoView({ block: "start", behavior: "smooth" }),
+      ),
+    );
+  };
 
   /** The name field is on the layer's row, so the panel is brought out
    * for it: from the menus on a phone, with the panel put away, Rename…
@@ -16530,7 +16557,7 @@ export function App() {
     let together = home !== null;
     try {
       // A photograph, or work done over one, goes just above the one
-      // picked, as Duplicate and the Adjust menu put theirs: on top of the
+      // picked, as Duplicate and the Adjustments rows put theirs: on top of the
       // page it covered, or changed, the title set on it.
       const picked = selected === null ? undefined : layerAt(selected);
       const over =
@@ -17814,6 +17841,12 @@ export function App() {
     if (!typingBoxFocused()) return false;
     stepInline(back);
     return true;
+  };
+  /** The panel's own Bold, Italic or Underline, which know what is picked:
+   * the words in the typing box, or the whole of the picked block. */
+  const textButton = (label: "Bold" | "Italic" | "Underline") => {
+    typingBoxFocused()?.focus({ preventScroll: true });
+    document.querySelector<HTMLButtonElement>(`.layer-props button[aria-label="${label}"]`)?.click();
   };
   /** Cut, Copy, Paste or Delete done in the typing box, as its chords do
    * them; false where the box has not the caret. */
@@ -24193,7 +24226,7 @@ export function App() {
             sub(
               `${what}-only`,
               icon,
-              `Only on ${clipName(selectedLayer.name)}`,
+              `${what === "Adjustment" ? "Adjustments only on" : "Only on"} ${clipName(selectedLayer.name)}`,
               // Dodge and burn paint over everything below; a layer of
               // its own has nothing for them to do.
               rows(
@@ -24207,6 +24240,11 @@ export function App() {
     return [...over, ...scoped];
   };
 
+  // In Photoshop's order, and its names where it has one for the thing:
+  // what a hand coming from there, or from Affinity, looks for first. Every
+  // row keeps its id wherever it moves, so a key a person gave it goes on
+  // reaching it.
+  const adjustments = presetRows("Adjustment", "adjust");
   const menus: (MenuSpec & { id: MenuId })[] = [
     {
       id: "file",
@@ -24268,14 +24306,9 @@ export function App() {
           ? [item("save-as", "save", "Save as…", saveFileAs, hint("save-as"))]
           : []),
         SEP,
-        // Bringing something in is its own kind of act — neither opening
-        // a document nor saving one — so it sits between them rather
-        // than in the middle of them, which is where it was.
         // Place takes whatever Open can read — a photograph, a camera's
         // raw file, a PDF, a Photoshop file — so it is not "image".
         item("place-image", "image", "Place…", () => pick(placeInputRef)),
-        ...(canListFonts() ? [item("local-fonts", "text", "Fonts on this computer…", askFonts)] : []),
-        item("load-font", "text", "Add font…", () => pick(fontInputRef)),
         SEP,
         // Thirteen rows lived here: PNG, PNG at 2×, at 3×, the same
         // three for what is picked, this artboard, every artboard,
@@ -24284,15 +24317,10 @@ export function App() {
         // — and still no way to ask for JPEG at 80, or a PNG at half
         // size. That is a dialog's job, and it is one now.
         item("export", "export", "Export…", () => openExport(), hint("export-window")),
-        // A shoot out in one go: raw files developed with one setting,
-        // photographs with this page's adjustments, all written as JPEGs,
-        // none of them opened on the page.
-        item("batch-export", "export", "Export many photographs…", () => pick(batchInputRef)),
         // Kept beside it because it is the one people press without
         // looking: the whole page, as it is, right now.
         // Photoshop's Quick Export as PNG.
         item("export-png", "export", "Quick export as PNG", exportPng, hint("export")),
-        item("print", "export", "Print…", printPage, hint("print")),
         // These stay rows because they are not one file. The window
         // exports a picture; these write a file per frame and a page per
         // frame, which is a different act with a different result. One
@@ -24312,9 +24340,15 @@ export function App() {
               ]),
             ]
           : []),
-        // The press profile used to sit here, under the exports. It is
-        // the document's own — what the page will be printed through —
-        // and is on the Page menu now, with the page's other properties.
+        // A shoot out in one go: raw files developed with one setting,
+        // photographs with this page's adjustments, all written as JPEGs,
+        // none of them opened on the page.
+        item("batch-export", "export", "Export many photographs…", () => pick(batchInputRef)),
+        SEP,
+        item("print", "export", "Print…", printPage, hint("print")),
+        // Where the app draws its own title bar there is no menu of the
+        // system's to leave by.
+        ...(ownTitleBar ? [SEP, item("quit", "selectNone", "Exit", () => void windowDo("close"))] : []),
       ],
     },
     {
@@ -24322,9 +24356,7 @@ export function App() {
       label: "Edit",
       entries: [
         // Only the verbs every application has, in the order every
-        // application has them. What used to be here as well — arranging
-        // layers, picking regions out of the page — was neither, and is
-        // now in the two menus named after those things.
+        // application has them.
         item("undo", "undo", "Undo", () => typingStep(true) || undo(), hint("undo")),
         item("redo", "redo", "Redo", () => typingStep(false) || redo(), hint("redo")),
         SEP,
@@ -24337,10 +24369,7 @@ export function App() {
           ? [item("copy-as-image", "copy", "Copy as image", copyAsImage)]
           : []),
         item("paste", "paste", "Paste", () => typingVerb("paste") || pasteFromMenu(), hint("paste")),
-        SEP,
-        item("duplicate", "duplicate", "Duplicate", duplicateSelected, hint("duplicate")),
-        // Affinity's Duplicate Linked: a copy that follows the original.
-        item("instance", "instance", "Duplicate linked", instanceSelected),
+        item("paste-in-place", "paste", "Paste in place", pasteInPlace, hint("paste-in-place")),
         item(
           "delete",
           "trash",
@@ -24357,14 +24386,19 @@ export function App() {
           onAMac() ? "⌫" : "Del",
         ),
         SEP,
+        // One more of what is picked: a copy, a copy that follows the
+        // original (Affinity's Duplicate Linked), or a row of them.
+        item("duplicate", "duplicate", "Duplicate", duplicateSelected, hint("duplicate")),
+        item("instance", "instance", "Duplicate linked", instanceSelected),
+        item("repeat", "duplicate", "Repeat…", repeatSelection),
+        SEP,
+        item("copy-style", "copy", "Copy style", copyStyle, hint("copy-style")),
+        item("paste-style", "paste", "Paste style", pasteStyle, hint("paste-style")),
+        SEP,
         // What a selection is filled or outlined with, as Photoshop's
         // Edit menu has them.
         item("fill-picked", "fill", "Fill selection", fillSelection),
         item("stroke-picked", "pen", "Stroke selection…", openStroke),
-        SEP,
-        item("copy-style", "copy", "Copy style", copyStyle, hint("copy-style")),
-        item("paste-in-place", "paste", "Paste in place", pasteInPlace, hint("paste-in-place")),
-        item("paste-style", "paste", "Paste style", pasteStyle, hint("paste-style")),
         SEP,
         item("find-replace", "text", "Find and replace…", () => setFindOpen(true), hint("find-replace")),
         SEP,
@@ -24378,39 +24412,101 @@ export function App() {
       ],
     },
     {
-      id: "select",
-      label: "Select",
+      // The document itself: its colours, its size, which way up it is, its
+      // pages and the press it is for. Photoshop's Image, Affinity's
+      // Document.
+      id: "image",
+      label: "Image",
       entries: [
-        // Short names in the order Photoshop and Affinity put them, a
-        // word or two each. Layers are picked in the panel or with All
-        // layers; a *selection* is a region picked out of the page,
-        // which Deselect lets go of first. What is done with a
-        // selection lives where those programs keep it: Fill and
-        // Stroke in Edit, the two masks in Layer › Mask, Crop in Page.
-        item("select-all", "selectAll", "All layers", selectAll, hint("select-all")),
-        item("deselect", "check", "Deselect", deselectAll, hint("deselect")),
-        item("pick-inverse", "marqueeEllipse", "Inverse", pickInverse, hint("pick-inverse")),
-        item("pick-page", "marquee", "Whole page", pickWholePage),
+        sub("adjustments", "adjust", "Adjustments", adjustments.filter((e) => e.kind !== "sub")),
+        // The same list for the picked layer alone, a row of its own rather
+        // than a third menu beside the second.
+        ...adjustments.filter((e) => e.kind === "sub"),
+        // A flash's red eyes, clicked one after another.
+        item("red-eye", "eye", "Fix red eyes…", () => {
+          setTool("Move");
+          setPickingNeutral(false);
+          setFixingEyes(true);
+        }),
         SEP,
-        item("pick-subject", "wand", "Subject", pickSubject),
-        sub("similar", "layers", "Similar layers", [
-          item("same-fill", "fill", "Same fill colour", () => selectAlike("fill")),
-          item("same-stroke", "line", "Same stroke colour", () => selectAlike("stroke")),
-          item("same-kind", "layers", "Same kind of layer", () => selectAlike("kind")),
+        // The same design at another size; Canvas size is the same artwork
+        // on a page of another size. The two are asked for differently.
+        item("scale-page", "fit", "Image size…", () => setScalePageOpen(true)),
+        item("canvas-size", "crop", "Canvas size…", () => setCanvasSizeOpen(true)),
+        // Cut away the edge round the artwork: clear pixels where the
+        // corner is clear, the corner's colour where it is painted.
+        item("crop-to-picked", "crop", "Crop to selection", cropToSelection),
+        item("trim-page", "crop", "Trim empty edges", function trim() {
+          if (!session) return;
+          try {
+            let trimmed = true;
+            if (!cutPage(() => (trimmed = session.trim_page()), trim)) return;
+            if (trimmed) {
+              refresh(session);
+              fitView();
+            } else {
+              // Said, as an empty page's is: nothing happened, silently.
+              alert("Trim: no edge of the page is empty — the artwork already reaches every side.");
+            }
+          } catch (err) {
+            alert(`Trim: ${said(err)}`);
+          }
+        }),
+        SEP,
+        // Photoshop's Image Rotation: the whole page turned or flipped,
+        // where Layer › Transform turns what is picked.
+        sub("rotate-page", "turnRight", "Rotate and flip", [
+          item("turn-right", "turnRight", "Rotate 90° clockwise", () => turnPage(1)),
+          item("turn-left", "turnLeft", "Rotate 90° anticlockwise", () => turnPage(3)),
+          item("turn-over", "turnRight", "Rotate 180°", () => turnPage(2)),
+          SEP,
+          item("mirror-h", "flipH", "Flip page horizontal", () => mirrorPage(true)),
+          item("mirror-v", "flipV", "Flip page vertical", () => mirrorPage(false)),
         ]),
-        sub("from-layer", "marquee", "From layer", [
-          item("pick-from-layer", "wand", "Layer's shape", pickFromLayer),
-          item("pick-layer-mask", "mask", "Layer's mask", pickLayerMask),
+        item("straighten", "turnLeft", "Straighten…", () => {
+          setStraightenBy(0);
+          setLevelling(false);
+          setStraightenOpen(true);
+        }),
+        SEP,
+        // The other side of a card, the next page of a leaflet.
+        sub("pages", "frame", "Pages", [
+          item("add-page", "frame", "Add a page", addPage),
+          item("duplicate-page", "duplicate", "Duplicate page", duplicatePage),
+          item("page-earlier", "lower", "Move page earlier", () => movePage(false)),
+          item("page-later", "raise", "Move page later", () => movePage(true)),
+          item("number-pages", "text", "Number the pages", numberPages),
         ]),
         SEP,
-        sub("modify", "feather", "Modify", [
-          item("expand", "marquee", "Expand…", () => growAsked(1)),
-          item("contract", "marquee", "Contract…", () => growAsked(-1)),
-          item("feather", "mask", "Feather…", openFeather),
-        ]),
-        item("keep-picked", "marquee", "Save selection…", () => keepSelection()),
-        ...(kept.length > 0
-          ? [sub("kept-regions", "marquee", "Saved selections", kept.map((name, i) => item(`kept-${i}`, "marquee", name, () => pickKept(i, "replace"))))]
+        // The press profile is the document's own — what it will be
+        // printed through — so it belongs with the document's other
+        // properties. How this screen shows colour is not about the
+        // document at all, and is in Preferences with the other things
+        // that are only about looking.
+        item(
+          "press-profile",
+          hasIcc ? "check" : "profile",
+          hasIcc ? "Replace press profile…" : "Load press profile…",
+          () => pick(iccInputRef),
+        ),
+        ...(hasIcc
+          ? [
+              item(
+                "press-profile-out",
+                "profile",
+                "Take the press profile out",
+                () => {
+                  if (!session) return;
+                  session.clear_cmyk_profile();
+                  inksTaken.current.clear();
+                  setHasIcc(false);
+                  setProofing(false);
+                  setGamutWarn(false);
+                  setSavedAt(-1);
+                  refresh(session);
+                },
+              ),
+            ]
           : []),
       ],
     },
@@ -24418,13 +24514,24 @@ export function App() {
       id: "layer",
       label: "Layer",
       entries: [
-        // The layer menu in sections, each of a kind, and a family of
-        // rows behind one row wherever there are more than two of a
-        // kind — as Photoshop's Layer, Affinity's Layer and Arrange, and
-        // Illustrator's Object menus hold theirs. It had been fourteen
-        // rows in one run, each a sentence ("Cut the path at the
-        // anchor", "Put the picture's corners back"); the ids are kept,
-        // so a key anybody gave one still reaches it.
+        // In sections, each of a kind, and a family of rows behind one row
+        // wherever there are more than two of a kind — as Photoshop's
+        // Layer, Affinity's Layer and Arrange, and Illustrator's Object
+        // menus hold theirs.
+        sub("add-shape", "rect", "New", [
+          item("add-rect", "rect", "Rectangle", () => addInView("Rect")),
+          item("add-ellipse", "ellipse", "Ellipse", () => addInView("Ellipse")),
+          item("add-line", "line", "Line", () => addInView("Line")),
+          item("add-text", "text", "Text", () => addInView("Text")),
+          item("add-frame", "frame", "Frame", () => addInView("Frame")),
+        ]),
+        // An adjustment here is a layer, which is where Photoshop and
+        // Affinity both make one: the rows of Image › Adjustments again.
+        sub("new-adjustment", "adjust", "New adjustment layer", adjustments.filter((e) => e.kind !== "sub")),
+        item("rename", "text", "Rename…", () => {
+          if (selectedLayer) startRename(selectedLayer);
+        }),
+        SEP,
         item("group", "group", "Group", groupSelection, hint("group")),
         item("ungroup", "ungroup", "Ungroup", ungroupSelection, hint("ungroup")),
         sub("arrange", "raise", "Arrange", [
@@ -24514,26 +24621,15 @@ export function App() {
           SEP,
           item("offset-path", "shapes", "Offset path…", offsetPath),
           item("simplify-path", "node", "Simplify path…", simplifyPath),
-        ]),
-        sub("add-shape", "rect", "Add", [
-          item("add-rect", "rect", "Rectangle", () => addInView("Rect")),
-          item("add-ellipse", "ellipse", "Ellipse", () => addInView("Ellipse")),
-          item("add-line", "line", "Line", () => addInView("Line")),
-          item("add-text", "text", "Text", () => addInView("Text")),
-          item("add-frame", "frame", "Frame", () => addInView("Frame")),
-        ]),
-        item("repeat", "duplicate", "Repeat…", repeatSelection),
-        item("blend-shapes", "shapes", "Blend shapes…", blendSelection),
-        sub("convert", "shapes", "Convert", [
-          item("text-to-shapes", "text", "Text to shapes", textToShapes),
+          SEP,
           item("outline-stroke", "line", "Stroke to shape", outlineStroke),
           item("trace-picture", "image", "Picture to shapes…", tracePicture),
         ]),
-        item("merge-layers", "image", "Merge layers", mergeLayers),
+        item("blend-shapes", "shapes", "Blend shapes…", blendSelection),
+        SEP,
         ...(selectedLayer?.kind === "raster" ? [item("replace-picture", "image", "Replace picture…", askReplacement)] : []),
         ...(selectedLayer?.developed
           ? [
-              SEP,
               item("develop-again", "image", "Develop again…", developAgain),
               ...(developedOthers.length > 0
                 ? [
@@ -24547,6 +24643,7 @@ export function App() {
                 : []),
             ]
           : []),
+        item("merge-layers", "image", "Merge layers", mergeLayers),
         SEP,
         // Said as what pressing it will do, since a row that says
         // "Lock" over a locked layer is a row that lies.
@@ -24562,123 +24659,64 @@ export function App() {
           selectedLayer && !selectedLayer.visible ? "Show" : "Hide",
           () => setVisibleAll(!(selectedLayer?.visible ?? true)),
         ),
-        item("rename", "text", "Rename…", () => {
-          if (selectedLayer) startRename(selectedLayer);
-        }),
       ],
     },
     {
-      // Photoshop keeps these under Image > Adjustments and Affinity
-      // under Layer > New Adjustment; both are two menus deep for the
-      // first thing anyone does to a photograph. Here they were only on
-      // the panel's "+FX" list, which is no menus deep and nowhere a
-      // person looks. One menu, named after what it holds.
-      id: "adjust",
-      label: "Adjust",
+      // Photoshop's Type, Affinity's Text.
+      id: "text",
+      label: "Text",
       entries: [
-        ...presetRows("Adjustment", "adjust"),
+        item("bold", "text", "Bold", () => textButton("Bold"), chordLabel("mod+b")),
+        item("italic", "text", "Italic", () => textButton("Italic"), chordLabel("mod+i")),
+        item("underline", "text", "Underline", () => textButton("Underline"), chordLabel("mod+u")),
         SEP,
-        // A flash's red eyes, clicked one after another.
-        item("red-eye", "eye", "Fix red eyes…", () => {
-          setTool("Move");
-          setPickingNeutral(false);
-          setFixingEyes(true);
-        }),
+        item("text-to-shapes", "text", "Text to shapes", textToShapes),
+        SEP,
+        ...(canListFonts() ? [item("local-fonts", "text", "Fonts on this computer…", askFonts)] : []),
+        item("load-font", "text", "Add font…", () => pick(fontInputRef)),
+      ],
+    },
+    {
+      id: "select",
+      label: "Select",
+      entries: [
+        // Short names in the order Photoshop and Affinity put them, a
+        // word or two each. Layers are picked in the panel or with All
+        // layers; a *selection* is a region picked out of the page,
+        // which Deselect lets go of first. What is done with a
+        // selection lives where those programs keep it: Fill and
+        // Stroke in Edit, the two masks in Layer › Mask, Crop in Image.
+        item("select-all", "selectAll", "All layers", selectAll, hint("select-all")),
+        item("deselect", "check", "Deselect", deselectAll, hint("deselect")),
+        item("pick-inverse", "marqueeEllipse", "Inverse", pickInverse, hint("pick-inverse")),
+        item("pick-page", "marquee", "Whole page", pickWholePage),
+        SEP,
+        item("pick-subject", "wand", "Subject", pickSubject),
+        sub("similar", "layers", "Similar layers", [
+          item("same-fill", "fill", "Same fill colour", () => selectAlike("fill")),
+          item("same-stroke", "line", "Same stroke colour", () => selectAlike("stroke")),
+          item("same-kind", "layers", "Same kind of layer", () => selectAlike("kind")),
+        ]),
+        sub("from-layer", "marquee", "From layer", [
+          item("pick-from-layer", "wand", "Layer's shape", pickFromLayer),
+          item("pick-layer-mask", "mask", "Layer's mask", pickLayerMask),
+        ]),
+        SEP,
+        sub("modify", "feather", "Modify", [
+          item("expand", "marquee", "Expand…", () => growAsked(1)),
+          item("contract", "marquee", "Contract…", () => growAsked(-1)),
+          item("feather", "mask", "Feather…", openFeather),
+        ]),
+        item("keep-picked", "marquee", "Save selection…", () => keepSelection()),
+        ...(kept.length > 0
+          ? [sub("kept-regions", "marquee", "Saved selections", kept.map((name, i) => item(`kept-${i}`, "marquee", name, () => pickKept(i, "replace"))))]
+          : []),
       ],
     },
     {
       id: "filter",
       label: "Filter",
       entries: presetRows("Filter", "filter"),
-    },
-    {
-      id: "page",
-      label: "Page",
-      entries: [
-        // The other side of a card, the next page of a leaflet: asked for
-        // here, where there was nothing, and nobody knew a frame was one.
-        item("add-page", "frame", "Add a page", addPage),
-        ...(pageIds.length > 0
-          ? [
-              item("duplicate-page", "duplicate", "Duplicate page", duplicatePage),
-              item("page-earlier", "lower", "Move page earlier", () => movePage(false)),
-              item("page-later", "raise", "Move page later", () => movePage(true)),
-              item("number-pages", "text", "Number the pages", numberPages),
-            ]
-          : []),
-        SEP,
-        item("canvas-size", "crop", "Canvas size…", () => setCanvasSizeOpen(true)),
-        // Canvas size is the same artwork on a page of another size;
-        // this is the same design at another size — Photoshop's Image
-        // Size, Canva's Resize — and the two are asked for differently.
-        item("scale-page", "fit", "Resize page…", () => setScalePageOpen(true)),
-        // Cut away the edge round the artwork: clear pixels where the
-        // corner is clear, the corner's colour where it is painted.
-        item("crop-to-picked", "crop", "Crop to selection", cropToSelection),
-        item("trim-page", "crop", "Trim empty edges", function trim() {
-          if (!session) return;
-          try {
-            let trimmed = true;
-            if (!cutPage(() => (trimmed = session.trim_page()), trim)) return;
-            if (trimmed) {
-              refresh(session);
-              fitView();
-            } else {
-              // Said, as an empty page's is: nothing happened, silently.
-              alert("Trim: no edge of the page is empty — the artwork already reaches every side.");
-            }
-          } catch (err) {
-            alert(`Trim: ${said(err)}`);
-          }
-        }),
-        SEP,
-        // Photoshop's Image Rotation: the whole page turned or flipped,
-        // where Layer › Transform turns what is picked.
-        sub("rotate-page", "turnRight", "Rotate and flip", [
-          item("turn-right", "turnRight", "Rotate 90° clockwise", () => turnPage(1)),
-          item("turn-left", "turnLeft", "Rotate 90° anticlockwise", () => turnPage(3)),
-          item("turn-over", "turnRight", "Rotate 180°", () => turnPage(2)),
-          SEP,
-          item("mirror-h", "flipH", "Flip page horizontal", () => mirrorPage(true)),
-          item("mirror-v", "flipV", "Flip page vertical", () => mirrorPage(false)),
-        ]),
-        item("straighten", "turnLeft", "Straighten…", () => {
-          setStraightenBy(0);
-          setLevelling(false);
-          setStraightenOpen(true);
-        }),
-        SEP,
-        // The press profile is the document's own — what it will be
-        // printed through — so it belongs with the document's other
-        // properties. How this screen shows colour is not about the
-        // document at all, and is in Preferences with the other things
-        // that are only about looking.
-        item(
-          "press-profile",
-          hasIcc ? "check" : "profile",
-          hasIcc ? "Replace press profile…" : "Load press profile…",
-          () => pick(iccInputRef),
-        ),
-        ...(hasIcc
-          ? [
-              item(
-                "press-profile-out",
-                "profile",
-                "Take the press profile out",
-                () => {
-                  if (!session) return;
-                  session.clear_cmyk_profile();
-                  inksTaken.current.clear();
-                  setHasIcc(false);
-                  setProofing(false);
-                  setGamutWarn(false);
-                  setSavedAt(-1);
-                  refresh(session);
-                },
-              ),
-            ]
-          : []),
-      ],
     },
     {
       id: "view",
@@ -24734,13 +24772,6 @@ export function App() {
           () => setShowGuides((v) => !v),
           showGuides ? "✓" : undefined,
         ),
-        item(
-          "hide-panels",
-          panelsAway ? "check" : "eye",
-          "Hide tools and panel",
-          () => setPanelsAway((v) => !v),
-          panelsAway ? "✓" : undefined,
-        ),
         // Nothing to clear is nothing done: it was a step in the history
         // every time it was pressed on a page with no guides.
         item("clear-guides", "trash", "Clear guides", () => {
@@ -24774,6 +24805,37 @@ export function App() {
         // The monitor profile is in Preferences, under Colour, and only
         // there; Preferences, the toolbar and the keys are at the foot
         // of Edit, where Photoshop keeps them.
+      ],
+    },
+    {
+      // Where the parts of the window are brought back from, and where a
+      // hand from Photoshop looks for a panel it has lost.
+      id: "window",
+      label: "Window",
+      entries: [
+        item("show-layers", "layers", "Layers", () => showPanelAt(".panel-head")),
+        item("show-properties", "adjust", "Properties", () => showPanelAt(".layer-props")),
+        item("show-history", "undo", "History", () => showPanelAt(".history")),
+        SEP,
+        item(
+          "hide-panels",
+          panelsAway ? "check" : "eye",
+          "Hide tools and panel",
+          () => setPanelsAway((v) => !v),
+          panelsAway ? "✓" : undefined,
+        ),
+        item("reset-window", "fit", "Reset tools and panel", () => {
+          setFloating(null);
+          setPanelWidth(PANEL_USUAL);
+          setPanelsAway(false);
+        }),
+        ...(ownTitleBar
+          ? [
+              SEP,
+              item("minimize", "lower", "Minimise", () => void windowDo("minimize")),
+              item("maximize", "fit", maximized ? "Restore" : "Maximise", () => void windowDo("toggleMaximize")),
+            ]
+          : []),
       ],
     },
     {
@@ -24817,6 +24879,11 @@ export function App() {
       "crop-to-picked": noRegion,
       // Nothing picked out leaves nothing to turn inside out.
       "pick-inverse": noRegion,
+      // About a block of text, or the words being typed in one.
+      ...Object.fromEntries(["bold", "italic", "underline"].map((id) => [id, !inlineText && selectedLayer?.kind !== "text"])),
+      "show-properties": selectedLayer === null,
+      "show-history": history.past.length === 0 && history.future.length === 0,
+      ...Object.fromEntries(["duplicate-page", "page-earlier", "page-later", "number-pages"].map((id) => [id, pageIds.length === 0])),
       "zoom-selection": noRegion && selectionSet.length === 0,
       "clear-guides": docGuides.length === 0,
       "paste-style": styleClip.current === null,
@@ -24922,9 +24989,8 @@ export function App() {
   const menuShape = menuSignature(menus);
   // If the system bar will not take the menu, the one in the window comes
   // back: an app with no menu at all is worse than an app with two.
-  const [nativeMenuFailed, setNativeMenuFailed] = useState(false);
   useEffect(() => {
-    if (!isTauri()) return;
+    if (!menusOnTheSystem()) return;
     setNativeMenu(
       menusRef.current,
       (id) => {
@@ -25035,6 +25101,254 @@ export function App() {
               ))}
               <option value="Other">Other…</option>
             </select>
+  );
+
+  /** What the tool in hand can be told, each setting named: on the bar
+   * under the menus, or in a strip over the canvas where the window is too
+   * narrow for it. */
+  const hasOptions =
+    painting ||
+            cloning ||
+            tool === "Brush" ||
+            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool)) ||
+            (!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0);
+  const toolOptions = (
+    <>
+              {/* The colour first: it was only at the foot of the rail, below
+                  the edge of a laptop's window, and a brush painted in blue
+                  with nothing in sight to change it. */}
+              {!compact && ["Paint", "Brush", "Fill"].includes(tool) && (
+                <label className="tool-option">
+                  Colour
+                  <input
+                    type="color"
+                    value={fill}
+                    onChange={(e) => {
+                      setFill(e.target.value);
+                      setInkFrom(null);
+                    }}
+                    title="The colour to paint with"
+                    aria-label="Paint colour"
+                    className="fill-swatch"
+                  />
+                </label>
+              )}
+              {!compact && tool === "Wand" && (
+                <>
+                  <label className="tool-option">Tolerance {wandToleranceBox}%</label>
+                  <label className="tool-option">Take {wandReachBox}</label>
+                </>
+              )}
+              {/* What is done with what is picked, named: at the rail's foot
+                  these were bare boxes under the edge of the window. */}
+              {!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
+                <>
+                  <label className="tool-option">
+                    Grow by
+                    <NumberField
+                      min={-200}
+                      max={200}
+                      step={1}
+                      integer
+                      value={growBy}
+                      title="Press Enter to take what is picked this many page pixels further out; a minus sign takes it in"
+                      aria-label="Grow what is picked"
+                      className="brush-size"
+                      onValue={setGrowBy}
+                      onKeyDown={(e) => {
+                        if (e.key !== "Enter") return;
+                        try {
+                          if (session?.grow_selection(growBy)) refresh(session);
+                        } catch (err) {
+                          alert(`Select: ${said(err)}`);
+                        }
+                      }}
+                    />
+                    px
+                  </label>
+                  <button
+                    className={`mask-button${veilOn ? " active" : ""}`}
+                    aria-label="Show what is picked as a wash"
+                    aria-pressed={veilOn}
+                    title="Show what is picked as a wash over the rest"
+                    onClick={() => {
+                      showVeil.current = !veilOn;
+                      setVeilOn(!veilOn);
+                      if (session) refresh(session);
+                    }}
+                  >
+                    Wash
+                  </button>
+                  <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
+                    Save selection
+                  </button>
+                </>
+              )}
+              {!compact && (tool === "Polygon" || tool === "Star") && (
+                <label className="tool-option">
+                  {tool === "Star" ? "Points" : "Sides"} {sidesBox}
+                </label>
+              )}
+              {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
+              {painting && selectedMask !== null && !heldByLock(selected) && (
+                <button
+                  className={maskInHand ? "mask-button active" : "mask-button"}
+                  aria-pressed={maskInHand}
+                  title="Work in the layer's mask: the brush brings back what it hides, the eraser hides more, and nothing is painted over"
+                  onClick={() => setMaskHeld(maskInHand ? null : selected)}
+                >
+                  In the mask
+                </button>
+              )}
+              {(painting || cloning) && (
+                <>
+                  <label className="tool-option">
+                    Width
+                    <NumberField
+                      min={1}
+                      // To a thousand: two hundred was a small brush on
+                      // a five-thousand-pixel photograph.
+                      max={1000}
+                      value={paintSize}
+                      onValue={setPaintSize}
+                      title="Brush width"
+                      aria-label="Paint width"
+                      // What is typed here is not a step: its own undo takes it back.
+                      data-own-undo=""
+                      className="brush-size"
+                    />
+                    px
+                  </label>
+                  <label className="tool-option">
+                    Softness
+                    <input
+                      type="range"
+                      min={0}
+                      max={100}
+                      value={Math.round(paintSoftness * 100)}
+                      onChange={(e) => setPaintSoftness(Number(e.target.value) / 100)}
+                      title="How soft the brush's edge is"
+                      aria-label="Brush softness"
+                      className="paint-softness"
+                    />
+                    <span className="tool-option-value">
+                      {Math.round(paintSoftness * 100)}%
+                    </span>
+                  </label>
+                  <label className="tool-option">
+                    Opacity
+                    <input
+                      type="range"
+                      min={1}
+                      max={100}
+                      value={Math.round(paintOpacity * 100)}
+                      onChange={(e) => setPaintOpacity(Number(e.target.value) / 100)}
+                      title="How much of itself a stroke lays (1 to 9 set it to 10 to 90%, 0 to all of it)"
+                      aria-label="Brush opacity"
+                      className="paint-opacity"
+                    />
+                    <span className="tool-option-value">
+                      {Math.round(paintOpacity * 100)}%
+                    </span>
+                  </label>
+                  <span className="tool-option-sep" />
+                  <span className="tool-option-name">Brushes</span>
+              {/* The brushes kept by name: a press takes one up, alt
+                  forgets it, and the + keeps the numbers in hand under
+                  the next free name. A chip is drawn as the brush it
+                  stands for — its width as a dot, its softness as the
+                  dot's edge — since that is what a hand is choosing by. */}
+              <div className="palette brushes" role="group" aria-label="Brushes">
+                {prefs.brushes.map((br) => {
+                  const inHand =
+                    br.size === Math.round(paintSize) &&
+                    Math.abs(br.softness - paintSoftness) < 0.005 &&
+                    Math.abs((br.opacity ?? 1) - paintOpacity) < 0.005;
+                  return (
+                    <button
+                      key={br.name}
+                      className={inHand ? "swatch brush-chip active" : "swatch brush-chip"}
+                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft${(br.opacity ?? 1) < 1 ? `, ${Math.round((br.opacity ?? 1) * 100)}% opacity` : ""} — alt-click, Delete or a long press to forget it`)}
+                      aria-label={/^brush\b/i.test(br.name) ? br.name : `Brush ${br.name}`}
+                      aria-pressed={inHand}
+                      // A finger's way to forget one, as a preset's: the
+                      // screen's latched Alt is not worn here.
+                      {...chipHold(br.name, () => setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }))}
+                      onKeyDown={chipKeys(() =>
+                        setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }),
+                      )}
+                      onClick={(e) => {
+                        if (e.altKey) {
+                          if (e.detail > 1) return;
+                          setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) });
+                          return;
+                        }
+                        setPaintSize(br.size);
+                        setPaintSoftness(br.softness);
+                        setPaintOpacity(br.opacity ?? 1);
+                      }}
+                    >
+                      <span
+                        className="brush-dot"
+                        style={{
+                          width: `${Math.max(3, Math.min(20, Math.sqrt(br.size) * 1.9))}px`,
+                          height: `${Math.max(3, Math.min(20, Math.sqrt(br.size) * 1.9))}px`,
+                          filter: `blur(${(br.softness * 2.5).toFixed(1)}px)`,
+                        }}
+                      />
+                    </button>
+                  );
+                })}
+                <button
+                  className="swatch add"
+                  onClick={() => {
+                    // The brush in hand kept already is kept once: pressed
+                    // twice, it made two chips alike, both marked in hand.
+                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness && (o.opacity ?? 1) === paintOpacity);
+                    if (same) {
+                      alert(`This brush is kept already, as ${same.name}.`);
+                      return;
+                    }
+                    if (prefs.brushes.length >= KEPT_MOST) {
+                      alert(macWords(`${KEPT_MOST} brushes are kept, as many as are kept: forget one (alt-click or a long press) to keep this one.`));
+                      return;
+                    }
+                    const taken = new Set(prefs.brushes.map((o) => o.name));
+                    let n = prefs.brushes.length + 1;
+                    while (taken.has(`Brush ${n}`)) n++;
+                    setPrefs({
+                      brushes: [
+                        ...prefs.brushes,
+                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness, opacity: paintOpacity },
+                      ],
+                    });
+                  }}
+                  title="Keep this brush — its width, softness and opacity — by name"
+                  aria-label="Keep this brush"
+                >
+                  +
+                </button>
+              </div>
+                </>
+              )}
+              {tool === "Brush" && (
+                <label className="tool-option">
+                  Width
+                  <NumberField
+                    min={1}
+                    max={64}
+                    value={brushSize}
+                    onValue={setBrushSize}
+                    title="Brush width"
+                    aria-label="Brush width"
+                    // What is typed here is not a step: its own undo takes it back.
+                    data-own-undo=""
+                    className="brush-size"
+                  />
+                  px
+                </label>
+              )}
+    </>
   );
 
   return (
@@ -25162,21 +25476,22 @@ export function App() {
       )}
       <header
         className={
-          (!isTauri() || nativeMenuFailed) && !compact ? "topbar" : "topbar one-row"
+          `topbar${menusHere && !compact ? "" : " one-row"}${ownTitleBar ? " title-bar" : ""}`
         }
       >
         {/* The menus' row: the menus, and the document's name and facts.
             Where the menus are a drawer (a phone) or on the system's own
             bar (the desktop app), there is no row of menus to sit under,
             and the two rows are one (`one-row`). */}
-        <div className="topbar-menus">
-        <span className="brand">Chitrakar</span>
-        {/* The desktop shell puts these on the system menu bar, where a
-            Mac app's menus belong; in a browser they are here. */}
+        <div className="topbar-menus" data-tauri-drag-region={ownTitleBar ? "" : undefined}>
+        {/* The app's mark at the corner, as its window has it. */}
+        <img className="brand" src="./icons/icon-256.png" alt="Chitrakar" draggable={false} />
+        {/* On a Mac the shell puts these on the system menu bar, where a
+            Mac app's menus belong; everywhere else they are here. */}
         {/* On a phone the menus are one button and a drawer: nine labels
             are two rows of a bar that a phone held on its side has no
             room for, and a label is a small thing to hit with a thumb. */}
-        {(!isTauri() || nativeMenuFailed) && compact && (
+        {menusHere && compact && (
           <button
             className="chrome-button icon-only menu-sheet-toggle"
             // As the bar's press does: a number typed and not entered is
@@ -25192,7 +25507,7 @@ export function App() {
             <Icon name="menu" />
           </button>
         )}
-        {(!isTauri() || nativeMenuFailed) && !compact && (
+        {menusHere && !compact && (
           <nav className="menubar" aria-label="Main menu" onPointerDownCapture={putTypingAside}>
             {menus.map((m) => (
               <MenuButton
@@ -25209,8 +25524,9 @@ export function App() {
           </nav>
         )}
 
-        {/* The name of what is open, at the end of the menus' row,
+        {/* The name of what is open, in the middle of the menus' row,
             where an application's title sits. */}
+        <div className="doc-title" data-tauri-drag-region={ownTitleBar ? "" : undefined}>
         <input
           className="doc-name"
           dir="auto"
@@ -25247,7 +25563,8 @@ export function App() {
             •
           </span>
         )}
-        <span className="doc-chip">
+        </div>
+        <span className="doc-chip" data-tauri-drag-region={ownTitleBar ? "deep" : undefined}>
           {hasIcc && (
             <span className="icc-badge" title="A CMYK press profile is loaded">
               ICC ✓
@@ -25276,6 +25593,27 @@ export function App() {
             · {docDpi} dpi
           </span>
         </span>
+        {/* The window's own buttons, where the page draws its title bar. */}
+        {ownTitleBar && (
+          <div className="window-buttons" role="group" aria-label="Window">
+            <button type="button" aria-label="Minimise" title="Minimise" onClick={() => void windowDo("minimize")}>
+              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M0 5.5h10" /></svg>
+            </button>
+            <button
+              type="button"
+              aria-label={maximized ? "Restore" : "Maximise"}
+              title={maximized ? "Restore" : "Maximise"}
+              onClick={() => void windowDo("toggleMaximize")}
+            >
+              <svg viewBox="0 0 10 10" aria-hidden="true">
+                <path d={maximized ? "M.5 2.5h7v7h-7zM2.5 2.5v-2h7v7h-2" : "M.5.5h9v9h-9z"} />
+              </svg>
+            </button>
+            <button type="button" className="close" aria-label="Close" title="Close" onClick={() => void windowDo("close")}>
+              <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M.5.5l9 9M9.5.5l-9 9" /></svg>
+            </button>
+          </div>
+        )}
       </div>
       {/* The buttons, a row of their own under the menus, as every
           editor of this kind has them: beside the Help menu they read as
@@ -25348,6 +25686,51 @@ export function App() {
         </div>
         )}
 
+        <div className="chrome-group" role="group" aria-label="History">
+          {/* Out of steps, each says so and keeps the focus, rather than
+              being disabled: disabled under the focus it handed it to the
+              other, and Enter held on Undo went on to redo. */}
+          <button
+            className="chrome-button icon-only"
+            // What was typed in a box and not yet settled is dropped as
+            // the press takes the caret from it, as Ctrl+Z drops it there:
+            // settled as the box was left, it became a step of its own
+            // and the steps waiting to be redone were lost.
+            onPointerDown={() => dropUnsettled(document.activeElement)}
+            onClick={() => {
+              if (history.past.length > 0 || penMidPath) undo();
+            }}
+            title={tip("Undo", "undo")}
+            aria-disabled={history.past.length === 0 && !penMidPath}
+          >
+            <Icon name="undo" />
+          </button>
+          <button
+            className="chrome-button icon-only"
+            onPointerDown={() => dropUnsettled(document.activeElement)}
+            onClick={() => {
+              if (canRedo) redo();
+            }}
+            title={tip("Redo", "redo")}
+            aria-disabled={!canRedo}
+          >
+            <Icon name="redo" />
+          </button>
+        </div>
+
+        {/* What the tool in hand can be told, in one place that is always
+            there: Photoshop's options bar. It was a strip over the canvas
+            that came and went with the tool, which it still is where the
+            window is too narrow for this. */}
+        {docked && (
+          <div className="tool-options docked" role="toolbar" aria-label="Tool options">
+            <span className="tool-name">
+              <Icon name={TOOL_ICONS[tool]} size={16} />
+              {tool}
+            </span>
+            {hasOptions ? toolOptions : <span className="tool-about">{macWords(TOOL_ABOUT[tool])}</span>}
+          </div>
+        )}
         {/* What is picked out of the page. These were on the Select
             menu and nowhere else, and picking a region is not a thing
             done once — it is adjusted, inverted, softened, thrown away
@@ -25359,7 +25742,7 @@ export function App() {
             button has nothing: an ellipse marquee standing for "the
             rest instead", or a lasso for "nothing", says the wrong
             thing outright once the words are gone. */}
-        {prefs.barSelection && (
+        {prefs.barSelection && docked && (SELECT_TOOLS.includes(tool as never) || antRings.length > 0) && (
         <div className="chrome-group wide-only" role="group" aria-label="Selection">
           <button
             className="chrome-button icon-only"
@@ -25448,7 +25831,7 @@ export function App() {
         </div>
         )}
 
-        <span className="spacer" />
+        {!docked && <span className="spacer" />}
         {/* Where the pointer is on the page, in the units the rulers
             read in: what a ruler can only be squinted at for. Written
             straight into the element on every move rather than through
@@ -25516,38 +25899,6 @@ export function App() {
             </button>
           </div>
         )}
-
-        <div className="chrome-group" role="group" aria-label="History">
-          {/* Out of steps, each says so and keeps the focus, rather than
-              being disabled: disabled under the focus it handed it to the
-              other, and Enter held on Undo went on to redo. */}
-          <button
-            className="chrome-button icon-only"
-            // What was typed in a box and not yet settled is dropped as
-            // the press takes the caret from it, as Ctrl+Z drops it there:
-            // settled as the box was left, it became a step of its own
-            // and the steps waiting to be redone were lost.
-            onPointerDown={() => dropUnsettled(document.activeElement)}
-            onClick={() => {
-              if (history.past.length > 0 || penMidPath) undo();
-            }}
-            title={tip("Undo", "undo")}
-            aria-disabled={history.past.length === 0 && !penMidPath}
-          >
-            <Icon name="undo" />
-          </button>
-          <button
-            className="chrome-button icon-only"
-            onPointerDown={() => dropUnsettled(document.activeElement)}
-            onClick={() => {
-              if (canRedo) redo();
-            }}
-            title={tip("Redo", "redo")}
-            aria-disabled={!canRedo}
-          >
-            <Icon name="redo" />
-          </button>
-        </div>
 
         {/* The zoom is read and set in the same place: "show me this at
             four hundred percent" is a thing people say, and a wheel
@@ -25899,7 +26250,7 @@ export function App() {
               refresh(session);
               fitView();
             } catch (err) {
-              alert(`Resize page: ${said(err)}`);
+              alert(`Image size: ${said(err)}`);
             }
           }}
         />
@@ -27049,11 +27400,7 @@ export function App() {
               of the canvas. It had been squeezed into the foot of the
               rail as a bare number and an unlabelled slider, two and a
               half rem wide. A press here never reaches the canvas. */}
-          {(painting ||
-            cloning ||
-            tool === "Brush" ||
-            (!compact && ["Fill", "Wand", "Crop", "Polygon", "Star"].includes(tool)) ||
-            (!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0)) && (
+          {!docked && hasOptions && (
             <div
               className="tool-options"
               role="toolbar"
@@ -27061,240 +27408,7 @@ export function App() {
               onPointerDown={(e) => e.stopPropagation()}
               onContextMenu={(e) => e.stopPropagation()}
             >
-              {/* The colour first: it was only at the foot of the rail, below
-                  the edge of a laptop's window, and a brush painted in blue
-                  with nothing in sight to change it. */}
-              {!compact && ["Paint", "Brush", "Fill"].includes(tool) && (
-                <label className="tool-option">
-                  Colour
-                  <input
-                    type="color"
-                    value={fill}
-                    onChange={(e) => {
-                      setFill(e.target.value);
-                      setInkFrom(null);
-                    }}
-                    title="The colour to paint with"
-                    aria-label="Paint colour"
-                    className="fill-swatch"
-                  />
-                </label>
-              )}
-              {!compact && tool === "Wand" && (
-                <>
-                  <label className="tool-option">Tolerance {wandToleranceBox}%</label>
-                  <label className="tool-option">Take {wandReachBox}</label>
-                </>
-              )}
-              {/* What is done with what is picked, named: at the rail's foot
-                  these were bare boxes under the edge of the window. */}
-              {!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
-                <>
-                  <label className="tool-option">
-                    Grow by
-                    <NumberField
-                      min={-200}
-                      max={200}
-                      step={1}
-                      integer
-                      value={growBy}
-                      title="Press Enter to take what is picked this many page pixels further out; a minus sign takes it in"
-                      aria-label="Grow what is picked"
-                      className="brush-size"
-                      onValue={setGrowBy}
-                      onKeyDown={(e) => {
-                        if (e.key !== "Enter") return;
-                        try {
-                          if (session?.grow_selection(growBy)) refresh(session);
-                        } catch (err) {
-                          alert(`Select: ${said(err)}`);
-                        }
-                      }}
-                    />
-                    px
-                  </label>
-                  <button
-                    className={`mask-button${veilOn ? " active" : ""}`}
-                    aria-label="Show what is picked as a wash"
-                    aria-pressed={veilOn}
-                    title="Show what is picked as a wash over the rest"
-                    onClick={() => {
-                      showVeil.current = !veilOn;
-                      setVeilOn(!veilOn);
-                      if (session) refresh(session);
-                    }}
-                  >
-                    Wash
-                  </button>
-                  <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
-                    Save selection
-                  </button>
-                </>
-              )}
-              {!compact && (tool === "Polygon" || tool === "Star") && (
-                <label className="tool-option">
-                  {tool === "Star" ? "Points" : "Sides"} {sidesBox}
-                </label>
-              )}
-              {!compact && tool === "Crop" && <label className="tool-option">Ratio {cropRatioBox}</label>}
-              {painting && selectedMask !== null && !heldByLock(selected) && (
-                <button
-                  className={maskInHand ? "mask-button active" : "mask-button"}
-                  aria-pressed={maskInHand}
-                  title="Work in the layer's mask: the brush brings back what it hides, the eraser hides more, and nothing is painted over"
-                  onClick={() => setMaskHeld(maskInHand ? null : selected)}
-                >
-                  In the mask
-                </button>
-              )}
-              {(painting || cloning) && (
-                <>
-                  <label className="tool-option">
-                    Width
-                    <NumberField
-                      min={1}
-                      // To a thousand: two hundred was a small brush on
-                      // a five-thousand-pixel photograph.
-                      max={1000}
-                      value={paintSize}
-                      onValue={setPaintSize}
-                      title="Brush width"
-                      aria-label="Paint width"
-                      // What is typed here is not a step: its own undo takes it back.
-                      data-own-undo=""
-                      className="brush-size"
-                    />
-                    px
-                  </label>
-                  <label className="tool-option">
-                    Softness
-                    <input
-                      type="range"
-                      min={0}
-                      max={100}
-                      value={Math.round(paintSoftness * 100)}
-                      onChange={(e) => setPaintSoftness(Number(e.target.value) / 100)}
-                      title="How soft the brush's edge is"
-                      aria-label="Brush softness"
-                      className="paint-softness"
-                    />
-                    <span className="tool-option-value">
-                      {Math.round(paintSoftness * 100)}%
-                    </span>
-                  </label>
-                  <label className="tool-option">
-                    Opacity
-                    <input
-                      type="range"
-                      min={1}
-                      max={100}
-                      value={Math.round(paintOpacity * 100)}
-                      onChange={(e) => setPaintOpacity(Number(e.target.value) / 100)}
-                      title="How much of itself a stroke lays (1 to 9 set it to 10 to 90%, 0 to all of it)"
-                      aria-label="Brush opacity"
-                      className="paint-opacity"
-                    />
-                    <span className="tool-option-value">
-                      {Math.round(paintOpacity * 100)}%
-                    </span>
-                  </label>
-                  <span className="tool-option-sep" />
-                  <span className="tool-option-name">Brushes</span>
-              {/* The brushes kept by name: a press takes one up, alt
-                  forgets it, and the + keeps the numbers in hand under
-                  the next free name. A chip is drawn as the brush it
-                  stands for — its width as a dot, its softness as the
-                  dot's edge — since that is what a hand is choosing by. */}
-              <div className="palette brushes" role="group" aria-label="Brushes">
-                {prefs.brushes.map((br) => {
-                  const inHand =
-                    br.size === Math.round(paintSize) &&
-                    Math.abs(br.softness - paintSoftness) < 0.005 &&
-                    Math.abs((br.opacity ?? 1) - paintOpacity) < 0.005;
-                  return (
-                    <button
-                      key={br.name}
-                      className={inHand ? "swatch brush-chip active" : "swatch brush-chip"}
-                      title={macWords(`${br.name}: ${br.size} px, ${Math.round(br.softness * 100)}% soft${(br.opacity ?? 1) < 1 ? `, ${Math.round((br.opacity ?? 1) * 100)}% opacity` : ""} — alt-click, Delete or a long press to forget it`)}
-                      aria-label={/^brush\b/i.test(br.name) ? br.name : `Brush ${br.name}`}
-                      aria-pressed={inHand}
-                      // A finger's way to forget one, as a preset's: the
-                      // screen's latched Alt is not worn here.
-                      {...chipHold(br.name, () => setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }))}
-                      onKeyDown={chipKeys(() =>
-                        setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) }),
-                      )}
-                      onClick={(e) => {
-                        if (e.altKey) {
-                          if (e.detail > 1) return;
-                          setPrefs({ brushes: prefs.brushes.filter((o) => o.name !== br.name) });
-                          return;
-                        }
-                        setPaintSize(br.size);
-                        setPaintSoftness(br.softness);
-                        setPaintOpacity(br.opacity ?? 1);
-                      }}
-                    >
-                      <span
-                        className="brush-dot"
-                        style={{
-                          width: `${Math.max(3, Math.min(20, Math.sqrt(br.size) * 1.9))}px`,
-                          height: `${Math.max(3, Math.min(20, Math.sqrt(br.size) * 1.9))}px`,
-                          filter: `blur(${(br.softness * 2.5).toFixed(1)}px)`,
-                        }}
-                      />
-                    </button>
-                  );
-                })}
-                <button
-                  className="swatch add"
-                  onClick={() => {
-                    // The brush in hand kept already is kept once: pressed
-                    // twice, it made two chips alike, both marked in hand.
-                    const same = prefs.brushes.find((o) => o.size === Math.round(paintSize) && o.softness === paintSoftness && (o.opacity ?? 1) === paintOpacity);
-                    if (same) {
-                      alert(`This brush is kept already, as ${same.name}.`);
-                      return;
-                    }
-                    if (prefs.brushes.length >= KEPT_MOST) {
-                      alert(macWords(`${KEPT_MOST} brushes are kept, as many as are kept: forget one (alt-click or a long press) to keep this one.`));
-                      return;
-                    }
-                    const taken = new Set(prefs.brushes.map((o) => o.name));
-                    let n = prefs.brushes.length + 1;
-                    while (taken.has(`Brush ${n}`)) n++;
-                    setPrefs({
-                      brushes: [
-                        ...prefs.brushes,
-                        { name: `Brush ${n}`, size: Math.round(paintSize), softness: paintSoftness, opacity: paintOpacity },
-                      ],
-                    });
-                  }}
-                  title="Keep this brush — its width, softness and opacity — by name"
-                  aria-label="Keep this brush"
-                >
-                  +
-                </button>
-              </div>
-                </>
-              )}
-              {tool === "Brush" && (
-                <label className="tool-option">
-                  Width
-                  <NumberField
-                    min={1}
-                    max={64}
-                    value={brushSize}
-                    onValue={setBrushSize}
-                    title="Brush width"
-                    aria-label="Brush width"
-                    // What is typed here is not a step: its own undo takes it back.
-                    data-own-undo=""
-                    className="brush-size"
-                  />
-                  px
-                </label>
-              )}
+              {toolOptions}
             </div>
           )}
           {/* Rulers along the top and left edges, marked in document
@@ -33353,10 +33467,10 @@ function ScalePageDialog({
       <div
         className="modal"
         role="dialog"
-        aria-label="Resize page"
+        aria-label="Image size"
         onPointerDown={(e) => e.stopPropagation()}
       >
-        <h2>Resize page</h2>
+        <h2>Image size</h2>
         <p className="modal-aside">
           {shown(width)} × {shown(height)} {units} now. Everything on the
           page scales with it.
