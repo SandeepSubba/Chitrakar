@@ -5146,7 +5146,27 @@ impl Session {
         // merged into: over it they make what they made, and where it lets
         // the page through, near enough to be told of (`merge_moved`).
         let mut before = None;
-        let shared_blend = {
+        // All of a run that is drawn as a group (`runs_as_groups`): what is
+        // clipped works on the layer it is clipped to, and that layer's
+        // blend and fade are the whole run's — the picture's, then. A heal
+        // on a photograph at half its opacity, merged, brought half the
+        // spot back.
+        let run = match showing.as_slice() {
+            [base, rest @ ..] if !rest.is_empty() => self
+                .doc
+                .runs_as_groups()
+                .and_then(|d| {
+                    let group = d.parent_of(*base)?;
+                    let of = d.children_of(group).ok()?;
+                    (group != parent && showing.iter().all(|id| of.contains(id)))
+                        .then(|| d.node(group).ok().map(|g| (g.blend, g.opacity)))?
+                })
+                .filter(|_| !all_clipped),
+            _ => None,
+        };
+        let shared_blend = if run.is_some() {
+            None
+        } else {
             use chitrakar_doc::BlendMode as B;
             let blends = showing
                 .iter()
@@ -5205,11 +5225,38 @@ impl Session {
                     id: *only,
                     clipped: false,
                 });
+                // With layers clipped to it, its fade is theirs too and
+                // stays one: in the picture's pixels, they were laid whole
+                // on a base half there.
+                if !clipped_effects && node.opacity < 1.0 {
+                    live = Some((Vec::new(), node.opacity));
+                    gather.push(Command::SetOpacity {
+                        id: *only,
+                        opacity: 1.0,
+                    });
+                }
                 Some(kept)
+            }
+            _ if run.is_some() => {
+                let (blend, opacity) = run.unwrap_or_default();
+                live = Some((Vec::new(), opacity));
+                gather.push(Command::SetBlendMode {
+                    id: showing[0],
+                    blend: chitrakar_doc::BlendMode::Normal,
+                });
+                gather.push(Command::SetOpacity {
+                    id: showing[0],
+                    opacity: 1.0,
+                });
+                Some((blend, false))
             }
             _ => shared_blend.map(|b| (b, false)),
         };
         scratch.apply(Command::Batch(gather))?;
+        // Drawn as the page draws them.
+        if let Some(grouped) = scratch.runs_as_groups() {
+            scratch = grouped;
+        }
         // What the layers that draw something reach. An adjustment or a
         // filter among them says "everything", meaning everything under
         // it — which, gathered, is only the layers with it — so it adds
@@ -5401,10 +5448,13 @@ impl Session {
         // Light past white, where what is merged is see-through, shows on
         // the page through the fade and cannot in a picture, which stops at
         // white: enough of it is said (`merge_dimmed`).
+        let fade = live.as_ref().map_or(1.0, |(_, opacity)| *opacity);
         self.dimmed = surface
             .pixels
             .iter()
-            .filter(|p| p.a > 0.02 && p.a < 0.98 && p.r.max(p.g).max(p.b) > p.a + 0.04)
+            .filter(|p| {
+                p.a * fade > 0.02 && p.a * fade < 0.98 && p.r.max(p.g).max(p.b) > p.a + 0.04
+            })
             .count()
             > surface.pixels.len() / 500;
         let resource_id = self.doc.add_resource(w, h, surface.to_srgb8());
@@ -36314,6 +36364,68 @@ mod tests {
             s.apply(Command::SetOpacity { id, opacity: 0.5 }).unwrap();
         }
         assert!(s.merge_layers(&[kids[1], kids[2]]).is_err(), "refused");
+    }
+
+    /// What is clipped to a faded or a blended layer merges with it to what
+    /// the page showed: the fade and the blend are the whole run's. A heal
+    /// on a photograph at half its opacity, merged, brought half the spot
+    /// back, and one on a multiplied photograph could not be merged.
+    #[test]
+    fn a_faded_or_blended_layer_merges_with_what_is_clipped_to_it() {
+        use chitrakar_doc::BlendMode as B;
+        let c = |r: f32, g: f32, b: f32| AuthoredColor::Srgb { r, g, b, a: 1.0 };
+        for (blend, opacity, alone) in [
+            (B::Normal, 0.5, false),
+            (B::Multiply, 1.0, false),
+            (B::Screen, 0.6, false),
+            (B::Normal, 0.5, true),
+        ] {
+            let mut s = Session::new(60, 40, ColorMode::Rgb);
+            let root = s.document().root();
+            for (i, (name, w, colour, x)) in [
+                ("sky", 60.0, c(0.4, 0.6, 0.9), 0.0),
+                ("base", 30.0, c(0.9, 0.8, 0.2), 5.0),
+                ("held", 30.0, c(0.1, 0.1, 0.1), 20.0),
+                ("over", 10.0, c(0.9, 0.1, 0.1), 0.0),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let mut n = rect_of(name, w, 40.0, colour);
+                n.transform = Transform::translation(x, 0.0);
+                n.clipped = name == "held";
+                if name == "base" {
+                    n.blend = blend;
+                    n.opacity = opacity;
+                }
+                s.apply(Command::AddNode {
+                    parent: root,
+                    index: i,
+                    node: n,
+                })
+                .unwrap();
+            }
+            let kids = s.document().children_of(root).unwrap().to_vec();
+            let before = s.render().unwrap().to_srgb8();
+            let these: &[NodeId] = match alone {
+                true => &kids[1..2],
+                false => &kids[1..3],
+            };
+            let merged = s.merge_layers(these).unwrap();
+            let node = s.document().node(merged).unwrap();
+            assert_eq!((node.blend, node.opacity), (blend, opacity));
+            let after = s.render().unwrap().to_srgb8();
+            let most = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).max();
+            assert!(most <= Some(2), "{blend:?} {opacity}: {most:?}");
+            s.undo().unwrap();
+            // And with the sky under it, one picture of them all.
+            if blend == B::Normal {
+                s.merge_layers(&kids[..3]).unwrap();
+                let after = s.render().unwrap().to_srgb8();
+                let most = before.iter().zip(&after).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(most <= Some(2), "with the sky: {most:?}");
+            }
+        }
     }
 
     /// An adjustment given to one layer adjusts the layer, not its

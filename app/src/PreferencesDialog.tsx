@@ -694,11 +694,11 @@ export function PreferencesDialog({
                     onChange={(e) => setPrefs({ wheel: e.target.value as WheelDoes })}
                     aria-label="The wheel"
                   >
-                    <option value="auto">Zooms; two fingers on a trackpad scroll</option>
+                    <option value="auto">Zooms; a trackpad scrolls</option>
                     <option value="zoom">Zooms, a trackpad's too</option>
                     <option value="scroll">Scrolls, a mouse's too</option>
                   </select>
-                  <span className="hint">{macWords("Ctrl or Alt held always zooms")}</span>
+                  <span className="hint">{macWords("with Ctrl or Alt held it zooms")}</span>
                 </label>
                 {num("Arrow key moves", prefs.nudge, (v) => setPrefs({ nudge: v }), {
                   min: 0.1,

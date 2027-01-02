@@ -4841,7 +4841,9 @@ export function App() {
         if (!on) return;
         const r = on.getBoundingClientRect();
         const top = r.top - rail.getBoundingClientRect().top - rail.clientTop + rail.scrollTop;
-        const bottom = top + r.height;
+        // (Clear of the two colours, which stand over the rail's foot.)
+        const foot = rail.querySelector<HTMLElement>(".inks")?.offsetHeight ?? 0;
+        const bottom = top + r.height + (foot && foot + 8);
         if (top < rail.scrollTop) rail.scrollTop = top;
         else if (bottom > rail.scrollTop + rail.clientHeight) rail.scrollTop = bottom - rail.clientHeight;
       };
@@ -18550,7 +18552,8 @@ export function App() {
   /** Whether a press just outside a corner is for what lies there, another
    * layer or the page, rather than to turn the picked one. */
   const notToTurn = (e: React.PointerEvent): boolean => {
-    if (e.button > 0 || e.ctrlKey || e.metaKey || e.shiftKey || e.altKey || spaceRef.current) return true;
+    if (e.button > 0 || e.ctrlKey || e.metaKey || e.altKey || spaceRef.current) return true;
+    // (Shift turns by steps, and picks another layer where one lies there.)
     const [x, y] = docPoint(e);
     const hit = session?.hit_test_near(x, y, LINE_REACH / view.zoom);
     return hit !== undefined && hit !== null && hit !== selected;

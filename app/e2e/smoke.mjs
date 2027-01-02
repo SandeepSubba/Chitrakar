@@ -36888,6 +36888,21 @@ assert(
   }
   const looks = (name) => page.locator(".docked button", { hasText: name }).first().evaluate((el) => getComputedStyle(el).backgroundColor);
   assert((await looks("Hide")) !== (await looks("Show")), "the one of Show and Hide in force looks pressed");
+  // A tool picked by its key shows on the rail, clear of the two colours.
+  const wasSize = page.viewportSize();
+  await page.setViewportSize({ width: 1366, height: 650 });
+  for (const [key, name] of [["z", "Zoom"], ["h", "Hand"], ["v", "Move"]]) {
+    await page.keyboard.press(key);
+    await page.waitForTimeout(250);
+    const [tool, inks] = await page.evaluate((n) => {
+      const box = (el) => el?.getBoundingClientRect();
+      const on = [...document.querySelectorAll('.toolbar .tool[aria-pressed="true"]')].find((el) => !el.closest(".tool-flyout"));
+      return [box(on), box(document.querySelector(".inks"))].map((r) => r && [r.top, r.bottom]);
+    }, name);
+    assert(tool && inks && (tool[1] <= inks[0] || tool[0] >= inks[1]), `${name} by its key is seen on the rail (${tool}, ${inks})`);
+  }
+  await page.setViewportSize(wasSize);
+  await page.waitForTimeout(250);
   // A window's main button under the pointer is still the main button.
   await page.keyboard.press("Control+Shift+e");
   const main = page.locator(".modal .mask-button.primary");

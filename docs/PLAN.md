@@ -887,6 +887,8 @@ without reading anything else.*
      Help in the title bar with the document's name, the tool's options in
      one place under them, and on Windows and Linux one bar where there
      were three.
+     The two-hundred-and-tenth, a recheck: what is clipped to a faded or a
+     blended layer merges with it to what the page showed.
      The two-hundred-and-eighth and ninth, windows, speed and memory: a healed
      photograph merges into a picture of its own size, whatever that is, a
      window's main button can be read under the pointer, and messages say
@@ -13966,6 +13968,21 @@ without reading anything else.*
   options stay in one place beside undo, where they were a strip over the
   canvas that came and went; the selection's buttons come with a tool that
   picks. Left: the shell's bar has been run on Linux and not on Windows.
+
+  **Two hundred and ten (January 2027): a recheck of 201 to 209.** 459
+  merges of two layers, 20 blends in a PDF read by poppler and ghostscript,
+  the corners, the bar and the rail at every width, and sixteen runs of the
+  chance editor, each undone, redone, saved and reopened to the same pixels.
+  What is clipped to a faded layer, merged with it, was drawn whole over a
+  base half there: a healed photograph at half its opacity got half its spot
+  back, unsaid. A merge now draws runs as the page does (`runs_as_groups`),
+  and a whole run merged keeps its base's blend and fade on the picture, so
+  a healed photograph on Multiply merges too; one faded layer turned into a
+  picture keeps its opacity, as in Photoshop. The Zoom and Hand tools, by
+  their keys, stood hidden behind the two colours on a laptop's rail. Shift
+  held before the press turns a layer by steps. Left: in a PDF a half-clear
+  layer in a group, over two colours, is up to 30 levels off; several layers
+  picked have no place to turn them outside their box.
 
   **Two hundred and eight and nine (January 2027): windows, settings,
   messages, speed and memory.** Every menu row was pressed in five states and
