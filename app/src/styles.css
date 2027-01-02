@@ -1040,6 +1040,13 @@ body {
   width: 4.5rem;
 }
 
+/* Side by side: pushed to the far end each, as in a panel's row, they
+   stood a hand apart across the bar. */
+.tool-options .mask-button {
+  margin-left: 0;
+  white-space: nowrap;
+}
+
 .tool-options.docked .tool-option-name {
   display: none;
 }
@@ -1908,6 +1915,163 @@ body {
 .straighten-panel .modal-actions {
   position: static;
   background: none;
+}
+
+/* Select and Mask: its picture over the canvas, and its window in front of
+   the panel. What else lies over the canvas waits with the editor. */
+.matte-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 25;
+  overflow: hidden;
+  cursor: none;
+  touch-action: none;
+}
+
+.matte-stage.handing {
+  cursor: grab;
+}
+
+.canvas-host:has(> .matte-stage) > :not(#engine-canvas, #engine-page, .matte-stage) {
+  visibility: hidden;
+}
+
+/* The rest of the editor, waiting. */
+body:has(.matte-window) :is(.topbar, .toolbar)[inert],
+body:has(.matte-window) .topbar [inert] {
+  opacity: 0.4;
+}
+
+.matte-tools [aria-pressed="true"] {
+  background: color-mix(in srgb, var(--accent) 24%, transparent);
+  color: var(--accent);
+}
+
+.matte-ring {
+  position: absolute;
+  top: 0;
+  left: 0;
+  box-sizing: border-box;
+  border: 1px solid #fff;
+  border-radius: 50%;
+  outline: 1px solid rgb(0 0 0 / 0.6);
+  pointer-events: none;
+}
+
+.matte-window {
+  position: fixed;
+  right: 0;
+  bottom: 0;
+  top: var(--matte-top, 0);
+  z-index: 40;
+  box-sizing: border-box;
+  max-width: 100vw;
+  overflow-y: auto;
+  padding: 0.7rem 0.8rem 0;
+  background: var(--panel);
+  border-left: 1px solid var(--border);
+  font-size: 0.8rem;
+}
+
+.matte-window:focus {
+  outline: none;
+}
+
+.matte-window h2 {
+  margin: 0;
+  font-size: 0.9rem;
+}
+
+.matte-window h3 {
+  margin: 0.8rem 0 0.35rem;
+  padding-top: 0.6rem;
+  border-top: 1px solid var(--line);
+  font-size: 0.72rem;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.matte-window .modal-aside {
+  margin: 0.2rem 0 0;
+}
+
+.matte-window .row {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+  margin: 0.3rem 0;
+}
+
+.matte-window .row > span:first-child {
+  flex: none;
+  width: 4.4rem;
+}
+
+.matte-window .row > input[type="range"],
+.matte-window .row > select {
+  flex: 1;
+  min-width: 0;
+}
+
+.matte-window .row select,
+.matte-window .row input[type="number"] {
+  background: var(--bg);
+  color: var(--text);
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  padding: 0.2rem;
+  font: inherit;
+}
+
+.matte-window .row input[type="number"] {
+  box-sizing: border-box;
+  width: 3.6rem;
+}
+
+.matte-window .unit {
+  width: 1.1rem;
+  color: var(--muted);
+}
+
+.matte-window .unit.wide {
+  width: 2.6rem;
+  text-align: right;
+}
+
+.matte-window .checks {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.matte-window .checks label {
+  display: flex;
+  align-items: center;
+  gap: 0.3rem;
+}
+
+.matte-steps {
+  display: flex;
+  margin-left: auto;
+}
+
+.matte-window .modal-actions {
+  position: sticky;
+  bottom: 0;
+  margin: 0 -0.8rem;
+  padding: 0.6rem 0.8rem;
+  background: var(--panel);
+  border-top: 1px solid var(--line);
+}
+
+/* A phone: the picture above, the window in the lower half. */
+@media (max-width: 640px) {
+  .matte-window {
+    top: 52vh;
+    left: 0;
+    width: auto !important;
+    border-left: 0;
+    border-top: 1px solid var(--border);
+  }
 }
 
 /* The line drawn along something that ought to be level. */

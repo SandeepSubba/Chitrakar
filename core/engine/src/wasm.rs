@@ -1002,20 +1002,93 @@ impl WasmSession {
             .map_err(to_js)
     }
 
-    /// `refined_edge`, tried on the page: kept or let go of as any preview is.
-    pub fn refine_edge(&mut self, id: f64, reach: f32, clean: bool) -> Result<(), JsError> {
-        self.inner.cancel_preview().map_err(to_js)?;
-        self.inner.let_go_of_tries();
-        let cmd = self
-            .inner
-            .refined_edge(NodeId(id as u64), reach, clean)
-            .map_err(to_js)?;
-        self.inner.preview_held(cmd).map_err(to_js)
+    /// Select and Mask (`matting.rs`): what is picked, or the mask of `id`,
+    /// taken up. `id` below nought is no layer. What is told of it, as JSON.
+    pub fn matte_begin(&mut self, id: f64) -> Result<String, JsError> {
+        let id = (id >= 0.0).then_some(NodeId(id as u64));
+        let info = self.inner.matte_begin(id).map_err(to_js)?;
+        Ok(serde_json::to_string(&info)?)
     }
 
-    /// The edges tried and not kept, let go of.
-    pub fn let_go_of_tries(&mut self) {
-        self.inner.let_go_of_tries();
+    /// A stroke of the window's brush: "edge", "edge-back", "keep" or "drop".
+    pub fn matte_press(&mut self, brush: &str, x: f32, y: f32, radius: f32) {
+        if let Some(brush) = crate::matting::MatteBrush::named(brush) {
+            self.inner.matte_press(brush, [x, y], radius);
+        }
+    }
+
+    pub fn matte_drag(&mut self, x: f32, y: f32) {
+        self.inner.matte_drag([x, y]);
+    }
+
+    pub fn matte_undo(&mut self) -> bool {
+        self.inner.matte_undo()
+    }
+
+    pub fn matte_redo(&mut self) -> bool {
+        self.inner.matte_redo()
+    }
+
+    pub fn matte_strokes(&self) -> Vec<u32> {
+        self.inner.matte_strokes().map(|n| n as u32).to_vec()
+    }
+
+    /// The window's view of it, as straight RGBA `w` by `h`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matte_view(
+        &mut self,
+        edge: &str,
+        show: &str,
+        full: f32,
+        first: bool,
+        band: bool,
+        zoom: f32,
+        x: f32,
+        y: f32,
+        w: u32,
+        h: u32,
+    ) -> Result<Vec<u8>, JsError> {
+        let edge = serde_json::from_str(edge)?;
+        let view = crate::matting::MatteView {
+            zoom,
+            origin: [x, y],
+            size: [w, h],
+        };
+        self.inner
+            .matte_view(edge, show, full, (first, band), view)
+            .map_err(to_js)
+    }
+
+    /// It among the other layers, as a preview of the part in view.
+    #[allow(clippy::too_many_arguments)]
+    pub fn matte_try(
+        &mut self,
+        edge: &str,
+        zoom: f32,
+        x: f32,
+        y: f32,
+        w: u32,
+        h: u32,
+    ) -> Result<(), JsError> {
+        let edge = serde_json::from_str(edge)?;
+        let view = crate::matting::MatteView {
+            zoom,
+            origin: [x, y],
+            size: [w, h],
+        };
+        self.inner.matte_try(edge, view).map_err(to_js)
+    }
+
+    /// Handed back as a "selection", a "mask" or a "layer": the layer it is
+    /// on, or -1.
+    pub fn matte_finish(&mut self, edge: &str, to: &str) -> Result<f64, JsError> {
+        let edge = serde_json::from_str(edge)?;
+        let on = self.inner.matte_finish(edge, to).map_err(to_js)?;
+        Ok(on.map_or(-1.0, |id| id.0 as f64))
+    }
+
+    pub fn matte_end(&mut self) {
+        self.inner.matte_end();
     }
 
     pub fn crop_page(&mut self, id: f64, dx: f32, dy: f32, w: f32, h: f32) -> Result<(), JsError> {

@@ -21,7 +21,7 @@
 const MODAL = ".modal-scrim [role=dialog], .sheet-scrim [role=dialog]";
 /** A window that leaves the page reachable: it takes the focus when it
  * appears and gives it back when it goes, but Tab may leave it. */
-const PANEL = ".straighten-panel";
+const PANEL = ".straighten-panel, .matte-window";
 /** The menus: the bar, its popups and the phone's button for them. */
 const MENUS = ".menubar, .menu, [role=menu], .menu-sheet-toggle";
 

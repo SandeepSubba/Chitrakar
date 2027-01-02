@@ -296,7 +296,7 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
           // made a page one pixel wide while the window still showed the
           // last width in range. Pressed again, it acts on what is shown.
           const typed = read(e.currentTarget.value);
-          if (typed !== null && !fits(typed) && e.currentTarget.closest(".modal, .straighten-panel")) {
+          if (typed !== null && !fits(typed) && e.currentTarget.closest(".modal, .straighten-panel, .matte-window")) {
             // Only the window's own button, the one that acts on it: a
             // press elsewhere (Preferences' Put everything back) is its own.
             const stop = (ev: MouseEvent) => {
@@ -312,7 +312,7 @@ export function NumberField({ value, onValue, min, max, integer, blankAs, show, 
         onBlur?.(e);
       }}
       onKeyDown={(e) => {
-        const inWindow = !!e.currentTarget.closest(".modal, .straighten-panel");
+        const inWindow = !!e.currentTarget.closest(".modal, .straighten-panel, .matte-window");
         if (e.key === "Enter") {
           // What was typed is settled — held to the box's range — and the
           // window drawn with it before the window acts: acting first, it

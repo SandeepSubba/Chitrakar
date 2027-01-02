@@ -81,6 +81,7 @@ import { ExportDialog } from "./ExportDialog";
 import { FontDialog } from "./FontDialog";
 import { borrowLayers, lendLayers } from "./carry";
 import { canListFonts, cutName, cutsOf, fontCuts, nearestCut, weightOf, forgetFaces, keepFaces, keptFaces, type LocalFamily } from "./localFonts";
+import { SelectAndMask, type MatteInfo } from "./SelectAndMask";
 import { NumberField } from "./NumberField";
 import { enterMeansGo } from "./dialogKeys";
 import { BatchDialog, type BatchFile } from "./BatchDialog";
@@ -2107,7 +2108,7 @@ if (typeof window !== "undefined") {
  * document behind it. */
 /** The last row of the Font list, which is not a face. */
 const ADD_FONT = "\u0000add";
-const WINDOWS = ".modal-scrim, .sheet-scrim, .straighten-panel, .menu-pop";
+const WINDOWS = ".modal-scrim, .sheet-scrim, .straighten-panel, .matte-window, .menu-pop";
 
 /** A press on the page or a ruler that put an open menu away does only
  * that: it went on to paint a stroke or let go of the picked layer under
@@ -2165,7 +2166,7 @@ function holdFingersBack(first: number): void {
  * a document took the session the raw was being developed on, and
  * Place then said "no raw file is open" and lost the settings. */
 const mustWait = (busy: () => boolean = () => false) =>
-  document.querySelector(".modal-scrim, .sheet-scrim, .straighten-panel") !== null || busy();
+  document.querySelector(".modal-scrim, .sheet-scrim, .straighten-panel, .matte-window") !== null || busy();
 async function windowsClosed(busy: () => boolean = () => false): Promise<void> {
   while (mustWait(busy)) {
     await new Promise((r) => setTimeout(r, 200));
@@ -4942,10 +4943,9 @@ export function App() {
    * canvas can reach it; this is the way to it for somebody who does not
    * yet know the rail has one. */
   const [featherOpen, setFeatherOpen] = useState(false);
-  /** The Refine edge window, as it is set: of which layer, how far from the
-   * edge it looks, and whether the old background's colour is taken out. */
-  const [refining, setRefining] = useState<{ id: NodeId; reach: number; clean: boolean } | null>(null);
-  const [refineBusy, setRefineBusy] = useState(false);
+  /** Select and Mask, while it is open: what the engine said of the cut-out
+   * as it took it up. */
+  const [matting, setMatting] = useState<MatteInfo | null>(null);
   const featherOpenRef = useRef(false);
   featherOpenRef.current = featherOpen;
   /** The sheet of keys and gestures, opened with "?" or from the View
@@ -6144,7 +6144,6 @@ export function App() {
         setLevelling(false);
         featherOpenRef.current = false;
         setFeatherOpen(false);
-        setRefining(null);
       }
       if (!featherTyped.current && !featherOpenRef.current) setSelectionFeather(s.selection_feather());
       // What is picked out, as the engine flattens it. Read on every
@@ -7012,41 +7011,30 @@ export function App() {
     session?.cancel_preview();
     if (session) refresh(session);
   };
-  /** The edge of the picked cut-out worked out again from its photograph:
-   * shown on the page as the window is set, and kept by its button. */
-  const openRefine = () => {
-    if (!session || selected === null || maskLocked()) return;
-    if (!selectedLayer?.has_mask || selectedLayer.kind !== "raster") {
-      alert("Refine edge: pick a photograph that is cut out — one with a mask, as Layer › Mask › Reveal selection gives it.");
+  /** Select and Mask: what is picked out, or else the picked layer's mask,
+   * taken into a window of its own to have its edge worked on. */
+  const openMatte = () => {
+    if (!session || matting) return;
+    endGesture();
+    if (antRings.length === 0 && !selectedLayer?.has_mask) {
+      alert("Select and Mask: select something first (Select › Subject finds what a photograph is of), or pick a layer that has a mask.");
       return;
     }
-    setRefining({ id: selected, reach: Math.max(4, Math.min(40, Math.round(Math.max(docSize[0], docSize[1]) / 150))), clean: true });
+    try {
+      setMatting(JSON.parse(session.matte_begin(selected ?? -1)) as MatteInfo);
+    } catch (err) {
+      alert(`Select and Mask: ${said(err)}`);
+    }
   };
-  const cancelRefine = () => {
-    setRefining(null);
-    session?.cancel_preview();
-    session?.let_go_of_tries();
+  const refreshMatte = useCallback(() => {
     if (session) refresh(session);
+  }, [session, refresh]);
+  const closeMatte = (gone: { to: string; layer: number } | null) => {
+    setMatting(null);
+    if (!session) return;
+    if (gone && gone.to !== "selection" && gone.layer >= 0) setSelected(gone.layer as NodeId);
+    refresh(session);
   };
-  // Tried a moment after the last change to the window: it goes over every
-  // pixel round the edge, which on a camera's photograph takes a second.
-  useEffect(() => {
-    if (!refining || !session) return;
-    setRefineBusy(true);
-    const wait = setTimeout(() => {
-      try {
-        session.refine_edge(refining.id, refining.reach, refining.clean);
-      } catch (err) {
-        setRefining(null);
-        session.cancel_preview();
-        alert(`Refine edge: ${said(err)}`);
-      }
-      setRefineBusy(false);
-      refresh(session);
-    }, 200);
-    return () => clearTimeout(wait);
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [refining]);
   /** Straighten let go of: the page as it was. */
   const cancelStraighten = () => {
     setStraightenOpen(false);
@@ -7065,8 +7053,8 @@ export function App() {
   // moved or flipped beside Straighten kept the turn, a Save wrote it
   // down, and the two windows open at once shared one preview. A press
   // on the canvas while the level line is being drawn is the window's.
-  const heldWindows = useRef({ cancelStraighten, cancelFeather, cancelRefine, straightenOpen, featherOpen, refining, levelling, tool });
-  heldWindows.current = { cancelStraighten, cancelFeather, cancelRefine, straightenOpen, featherOpen, refining, levelling, tool };
+  const heldWindows = useRef({ cancelStraighten, cancelFeather, straightenOpen, featherOpen, matting, levelling, tool });
+  heldWindows.current = { cancelStraighten, cancelFeather, straightenOpen, featherOpen, matting, levelling, tool };
   /** Let a standing Straighten or Feather go before what writes the
    * document down: a save asked for from the system's own menu bar comes
    * with no press on the page, and wrote down a turn not applied, then
@@ -7075,13 +7063,15 @@ export function App() {
     const h = heldWindows.current;
     if (h.straightenOpen) h.cancelStraighten();
     if (h.featherOpen) h.cancelFeather();
-    if (h.refining) h.cancelRefine();
+    // Select and Mask keeps what was done in it: only what it tries on the
+    // page goes, and is tried again with the next change.
+    if (h.matting) session?.cancel_preview();
     // What is typed so far is a step of its own: undone after a save, what
     // was typed since went with what the file has, and the page read as saved.
     if (document.activeElement instanceof HTMLTextAreaElement) endGesture();
   };
   useEffect(() => {
-    if (!straightenOpen && !featherOpen && !refining) return;
+    if (!straightenOpen && !featherOpen) return;
     const panelOf = (t: EventTarget | null) =>
       t instanceof Element ? t.closest(".straighten-panel") : null;
     const letGo = (keep: Element | null) => {
@@ -7089,7 +7079,6 @@ export function App() {
       const label = keep?.getAttribute("aria-label");
       if (h.straightenOpen && label !== "Straighten") h.cancelStraighten();
       if (h.featherOpen && label !== "Feather") h.cancelFeather();
-      if (h.refining && label !== "Refine edge") h.cancelRefine();
     };
     const onDown = (e: PointerEvent) => {
       const panel = panelOf(e.target);
@@ -7147,7 +7136,7 @@ export function App() {
       window.removeEventListener("pointerdown", onDown, true);
       window.removeEventListener("keydown", onKey, true);
     };
-  }, [straightenOpen, featherOpen, refining]);
+  }, [straightenOpen, featherOpen]);
   const previewFeather = (radius: number) => {
     if (!session) return;
     try {
@@ -14832,7 +14821,7 @@ export function App() {
         e.target.type === "range" &&
         on !== e.target &&
         (on instanceof HTMLInputElement || on instanceof HTMLTextAreaElement || on instanceof HTMLSelectElement) &&
-        !e.target.closest(".modal, .straighten-panel")
+        !e.target.closest(".modal, .straighten-panel, .matte-window")
       ) {
         on.blur();
       }
@@ -14845,7 +14834,7 @@ export function App() {
     // chosen one after the other were one step.
     const chosen = (e: Event) => {
       const at = e.target;
-      if (!(at instanceof HTMLInputElement) || at.type !== "color" || at.closest(".modal, .straighten-panel")) return;
+      if (!(at instanceof HTMLInputElement) || at.type !== "color" || at.closest(".modal, .straighten-panel, .matte-window")) return;
       // After the change itself is heard.
       queueMicrotask(() => endGestureRef.current());
     };
@@ -24570,7 +24559,7 @@ export function App() {
           // Photoshop's Reveal and Hide Selection.
           item("mask-from-picked", "mask", "Reveal selection", () => maskFromSelection(false)),
           item("hide-picked", "trash", "Hide selection", () => maskFromSelection(true)),
-          item("refine-edge", "wand", "Refine edge…", openRefine),
+          item("refine-edge", "wand", "Refine edge…", openMatte),
           ...(selectedLayer && selectedMask !== null
             ? [
                 SEP,
@@ -24707,6 +24696,7 @@ export function App() {
           item("contract", "marquee", "Contract…", () => growAsked(-1)),
           item("feather", "mask", "Feather…", openFeather),
         ]),
+        item("select-and-mask", "mask", "Select and Mask…", openMatte),
         item("keep-picked", "marquee", "Save selection…", () => keepSelection()),
         ...(kept.length > 0
           ? [sub("kept-regions", "marquee", "Saved selections", kept.map((name, i) => item(`kept-${i}`, "marquee", name, () => pickKept(i, "replace"))))]
@@ -24998,7 +24988,7 @@ export function App() {
         // is answered first, as the page under it waits.
         // So does a window of the editor's own: Undo chosen over the develop
         // window took back the last layer drawn behind it.
-        if (asking() || document.querySelector(".modal-scrim, .sheet-scrim")) return;
+        if (asking() || document.querySelector(".modal-scrim, .sheet-scrim, .matte-window")) return;
         for (const m of menusRef.current) {
           const row = findEntry(m.entries, id);
           if (row) {
@@ -25014,6 +25004,78 @@ export function App() {
     });
   }, [menuShape]);
 
+  /** How far the edge of what is picked is softened over, in page pixels: in
+   * the bar beside Grow by, and at the rail's foot on a phone. */
+  const featherBox = (
+    <NumberField
+      className={compact ? "tool-number" : "brush-size"}
+      min={0}
+      max={200}
+      step={1}
+      // As it is, to a tenth: rounded, 2.5 read 3.
+      value={Math.round(selectionFeather * 10) / 10}
+      title="How far the edge is softened over, in page pixels; Enter (or leaving the box) applies it"
+      aria-label="Selection feather"
+      // Applied when it has been typed, not at each keystroke:
+      // "12" was two steps of history, blurred at 1 on the way.
+      // And only what was typed: leaving the box applied what it
+      // showed, undone or not, and a Tab through it softened a
+      // region nobody had touched.
+      onValue={(v) => {
+        if (featherDropped.current) return;
+        featherTyped.current = true;
+        featherNow.current = v;
+        setSelectionFeather(v);
+      }}
+      onFocus={(e) => {
+        featherWasTyped.current = selectionFeather;
+        // Undo and Redo drop what is typed here, and a menu puts it
+        // aside until it is chosen from (`holdsOwnTyping`).
+        holdsOwnTyping.set(e.currentTarget, {
+          typed: () => featherTyped.current,
+          drop: () => {
+            featherTyped.current = false;
+            setSelectionFeather(featherWasTyped.current);
+            // A press on the bar's Undo drops it, and then the box
+            // is left, and leaving it hands back what it held: the
+            // 12 came back, to feather the next region.
+            featherDropped.current = true;
+            setTimeout(() => {
+              featherDropped.current = false;
+            }, 0);
+          },
+          settle: () => {
+            if (!featherTyped.current) return;
+            featherTyped.current = false;
+            featherWasTyped.current = featherNow.current;
+            if (session?.feather_selection(featherNow.current)) refresh(session);
+          },
+        });
+      }}
+      onKeyDown={(e) => {
+        // Escape takes back what was typed rather than applying it.
+        if (e.key === "Escape") {
+          featherTyped.current = false;
+          setSelectionFeather(featherWasTyped.current);
+          return;
+        }
+        if (e.key !== "Enter") return;
+        featherTyped.current = false;
+        // What Escape goes back to from here: what was applied,
+        // not what the box held when it took the focus.
+        featherWasTyped.current = selectionFeather;
+        if (session?.feather_selection(selectionFeather)) refresh(session);
+      }}
+      onBlur={(e) => {
+        // Put aside by a menu's press: the menu settles it.
+        if (ownTypingAside === e.currentTarget) return;
+        if (!featherTyped.current) return;
+        featherTyped.current = false;
+        featherWasTyped.current = selectionFeather;
+        if (session?.feather_selection(selectionFeather)) refresh(session);
+      }}
+    />
+  );
   /** What some tools are told: how far the wand's colour may stray, and
    * whether it keeps to the run of pixels clicked or takes the colour wherever
    * it is; how many sides, or points; what the crop is held to. */
@@ -25144,6 +25206,11 @@ export function App() {
               {!compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
                 <>
                   <label className="tool-option">
+                    Feather
+                    {featherBox}
+                    px
+                  </label>
+                  <label className="tool-option">
                     Grow by
                     <NumberField
                       min={-200}
@@ -25181,6 +25248,13 @@ export function App() {
                   </button>
                   <button className="mask-button" title="Keep what is picked out, under a name" onClick={() => keepSelection()}>
                     Save selection
+                  </button>
+                  <button
+                    className="mask-button"
+                    title={`Select and Mask — find hair, smooth, soften and shift the edge, and make a mask or a layer of it${chords.menuOf["select-and-mask"] ? ` (${chordLabel(chords.menuOf["select-and-mask"])})` : ""}`}
+                    onClick={openMatte}
+                  >
+                    Select and Mask…
                   </button>
                 </>
               )}
@@ -26284,19 +26358,18 @@ export function App() {
           }}
         />
       )}
-      {refining && (
-        <RefineDialog
-          reach={refining.reach}
-          clean={refining.clean}
-          busy={refineBusy}
-          onChange={(as) => setRefining({ ...refining, ...as })}
-          onCancel={cancelRefine}
-          onApply={() => {
-            if (refineBusy) return;
-            setRefining(null);
-            session?.commit_preview();
-            refresh(session!);
-          }}
+      {matting && session && hostRef.current && (
+        <SelectAndMask
+          session={session}
+          info={matting}
+          host={hostRef.current}
+          size={viewport}
+          view={view}
+          setView={setView}
+          fit={fitView}
+          width={Math.round(Math.min(Math.max(280, panelWidth) * prefs.uiScale, Math.max(260, window.innerWidth * 0.4)))}
+          refresh={refreshMatte}
+          onClose={closeMatte}
         />
       )}
       {subjectOffer !== null && (
@@ -26884,81 +26957,7 @@ export function App() {
               </div>
             </>
           )}
-          {/* How far the edge of what is picked is softened over. Shown
-              while a region-picking tool is in hand, since that is when
-              it is being decided — and it is the same number the mask
-              panel shows, set before the region is handed to a layer
-              rather than after. */}
-          {SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && (
-            <NumberField
-              className="tool-number"
-              min={0}
-              max={200}
-              step={1}
-              // As it is, to a tenth: rounded, 2.5 read 3.
-              value={Math.round(selectionFeather * 10) / 10}
-              title="How far the edge is softened over, in page pixels; Enter (or leaving the box) applies it"
-              aria-label="Selection feather"
-              // Applied when it has been typed, not at each keystroke:
-              // "12" was two steps of history, blurred at 1 on the way.
-              // And only what was typed: leaving the box applied what it
-              // showed, undone or not, and a Tab through it softened a
-              // region nobody had touched.
-              onValue={(v) => {
-                if (featherDropped.current) return;
-                featherTyped.current = true;
-                featherNow.current = v;
-                setSelectionFeather(v);
-              }}
-              onFocus={(e) => {
-                featherWasTyped.current = selectionFeather;
-                // Undo and Redo drop what is typed here, and a menu puts it
-                // aside until it is chosen from (`holdsOwnTyping`).
-                holdsOwnTyping.set(e.currentTarget, {
-                  typed: () => featherTyped.current,
-                  drop: () => {
-                    featherTyped.current = false;
-                    setSelectionFeather(featherWasTyped.current);
-                    // A press on the bar's Undo drops it, and then the box
-                    // is left, and leaving it hands back what it held: the
-                    // 12 came back, to feather the next region.
-                    featherDropped.current = true;
-                    setTimeout(() => {
-                      featherDropped.current = false;
-                    }, 0);
-                  },
-                  settle: () => {
-                    if (!featherTyped.current) return;
-                    featherTyped.current = false;
-                    featherWasTyped.current = featherNow.current;
-                    if (session?.feather_selection(featherNow.current)) refresh(session);
-                  },
-                });
-              }}
-              onKeyDown={(e) => {
-                // Escape takes back what was typed rather than applying it.
-                if (e.key === "Escape") {
-                  featherTyped.current = false;
-                  setSelectionFeather(featherWasTyped.current);
-                  return;
-                }
-                if (e.key !== "Enter") return;
-                featherTyped.current = false;
-                // What Escape goes back to from here: what was applied,
-                // not what the box held when it took the focus.
-                featherWasTyped.current = selectionFeather;
-                if (session?.feather_selection(selectionFeather)) refresh(session);
-              }}
-              onBlur={(e) => {
-                // Put aside by a menu's press: the menu settles it.
-                if (ownTypingAside === e.currentTarget) return;
-                if (!featherTyped.current) return;
-                featherTyped.current = false;
-                featherWasTyped.current = selectionFeather;
-                if (session?.feather_selection(selectionFeather)) refresh(session);
-              }}
-            />
-          )}
+          {compact && SELECT_TOOLS.includes(tool as never) && antRings.length > 0 && featherBox}
           {/* The regions this document has kept by name. Clicking one
               picks it out, with the modifiers a marquee takes, since it
               is a region arriving the same way. Ctrl-click forgets one,
@@ -33109,70 +33108,6 @@ function TraceDialog({
  * crooked horizon can be laid level against the edge of the page rather
  * than guessed at, and cropped back to the page's own proportions when it
  * is taken. */
-/** The edge of a cut-out, worked out again: how far from it to look, and
- * whether what is half see-through is to have the old background's colour in
- * it. Over the canvas, as Feather is: it is judged on the page. */
-function RefineDialog({
-  reach,
-  clean,
-  busy,
-  onChange,
-  onCancel,
-  onApply,
-}: {
-  reach: number;
-  clean: boolean;
-  busy: boolean;
-  onChange: (as: { reach?: number; clean?: boolean }) => void;
-  onCancel: () => void;
-  onApply: () => void;
-}) {
-  useEffect(() => {
-    const key = (e: KeyboardEvent) => {
-      if (e.key === "Escape") onCancel();
-      if (enterMeansGo(e)) onApply();
-    };
-    document.addEventListener("keydown", key);
-    return () => document.removeEventListener("keydown", key);
-  }, [onCancel, onApply]);
-  return (
-    <div className="straighten-panel" role="dialog" aria-label="Refine edge">
-      <div>
-        <h2>Refine edge</h2>
-        <label className="row">
-          Hair reaches
-          <input
-            type="range"
-            min={1}
-            max={150}
-            value={reach}
-            onChange={(e) => onChange({ reach: Number(e.target.value) })}
-            aria-label="Refine reach"
-          />
-          <span className="hint">{reach} px</span>
-        </label>
-        <label className="row check">
-          <input type="checkbox" checked={clean} onChange={(e) => onChange({ clean: e.target.checked })} aria-label="Take the background's colour out" />
-          Take the old background's colour out of the edge
-        </label>
-        <p className="modal-aside" role="status">
-          {busy
-            ? "Working it out…"
-            : "The mask is worked out again from the photograph, as far from its edge as hair, fur or leaves stand out. The brush and the eraser put right what is left."}
-        </p>
-        <div className="modal-actions">
-          <button className="mask-button" onClick={onCancel}>
-            Cancel
-          </button>
-          <button className="mask-button primary" onClick={onApply} disabled={busy}>
-            Refine
-          </button>
-        </div>
-      </div>
-    </div>
-  );
-}
-
 /** How far the edge of what is picked is softened over.
  *
  * A window rather than only the rail's number, because a region picked

@@ -878,6 +878,10 @@ without reading anything else.*
      The hundred-and-seventy-sixth, with a twelve-page catalogue: what is in a
      page picked by a band, styles on the palette, pages in reading order, every
      frame from the Export window, and pictures placed side by side.
+     Select and Mask, a window of its own for an edge: radius, smart radius,
+     smooth, feather, contrast and shift, a brush for hair, six ways to see
+     it, and a selection, a mask or a new layer out of it; and the bar's
+     selection settings side by side, Feather among them.
      The menus and the top of the window, as Photoshop and Affinity have
      them: File, Edit, Image, Layer, Text, Select, Filter, View, Window and
      Help in the title bar with the document's name, the tool's options in
@@ -13908,6 +13912,28 @@ without reading anything else.*
   brush strokes and of a poster of twenty photographs, ten seconds to a
   minute.
 
+  **Select and Mask (January 2027).** Asked for, as in Photoshop: Select ›
+  Select and Mask… (Ctrl+Alt+R, a button in the bar with a selection tool,
+  and Layer › Mask › Refine edge, which was a small window with a reach and
+  a tick). It takes up what is picked, or the picked layer's mask, over the
+  one photograph under it, and shows the cut-out as an onion skin, an
+  overlay, on black, on white, as the mask or among the layers. Radius,
+  smart radius and the refine edge brush ask the photograph; smooth,
+  feather, contrast, shift edge and invert work on what it says;
+  Decontaminate colours takes the old ground out of the edge, and then it
+  goes to a new layer. A brush adds and another takes away, with undo of
+  their own. The old look left a haze of the ground between hairs: where
+  hair is found its colours are now asked as well, between what is surely
+  the figure and what surely is not, and the haze is a tenth of what it was
+  (`the_ground_between_hairs_goes`) without a figure of many colours losing
+  any of them. A photograph of 24 megapixels answers a slider in a tenth of
+  a second or two, as only what is in view is worked out, and takes about
+  three seconds at OK. The bar's settings for a selection stood a hand
+  apart, and the feather was a number with no name at the rail's foot: they
+  are side by side, Feather first. Left: on a phone the window covers half
+  the picture, and a photograph whose corners were moved is worked on as
+  the page shows it.
+
   **The menus and the top of the window (January 2027).** Asked for: the
   menus were all over the place, and came after the top bar. They are in
   Photoshop's order and by its names where it has one. Image holds what is
@@ -14205,7 +14231,7 @@ without reading anything else.*
   *Nodes and the Pen*: a handle dragged brings its other round only where the two were in
   line, and the other keeps its length; pressing the last anchor with the Pen makes it a
   corner, and Alt while dragging moves the outgoing handle alone.
-  *Refine edge* (Layer › Mask; `refine.rs`, `Session::refined_edge`): the edge of a
+  *Refine edge* (Layer › Mask; now Select and Mask, `refine.rs`): the edge of a
   cut-out worked out again from the photograph within a reach (a guided filter, its three
   channels guiding), strands kept and what is between them let go, and the old
   background's colour taken out of them. A 24-megapixel portrait takes four seconds.

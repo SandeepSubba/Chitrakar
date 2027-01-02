@@ -10,6 +10,7 @@
 //! live previews) re-render only the pixels they can affect.
 
 pub mod carry;
+pub mod matting;
 mod pages;
 #[cfg(target_arch = "wasm32")]
 pub mod wasm;
@@ -1338,6 +1339,8 @@ pub struct Session {
     masks_stay: bool,
     /// Pictures made to be tried, and perhaps not kept (`let_go_of_tries`).
     tried: Vec<String>,
+    /// The Select and Mask window's table, while it is open.
+    matting: Option<Box<matting::Matting>>,
     /// How the pages stood as they were last asked for (`pages_laid`).
     pages_stood: std::cell::Cell<Option<pages::Rows>>,
     /// Whether what is pasted lands exactly where it was copied from.
@@ -1663,6 +1666,7 @@ impl Session {
             masks_stay: false,
             paste_in_place: false,
             tried: Vec::new(),
+            matting: None,
             pages_stood: Default::default(),
             sources_cut: Vec::new(),
             held_gesture: false,
@@ -2686,7 +2690,7 @@ impl Session {
         Ok(true)
     }
 
-    /// Pictures made to be tried (`refined_edge`) and not kept, let go of:
+    /// Pictures made to be tried (`matte_try`) and not kept, let go of:
     /// those neither the page nor any step names. Each try of a large
     /// photograph's edge is a hundred megabytes or two.
     pub fn let_go_of_tries(&mut self) {
@@ -8895,119 +8899,6 @@ impl Session {
             Some("Fix red eye".into()),
         )?;
         Ok(id)
-    }
-
-    /// The step that works out the edge of a cut-out photograph again from the
-    /// photograph itself, within `reach` of its pixels of where its mask gives
-    /// way (`chitrakar_render::refine`): hair and leaves a line cut off are
-    /// kept, and what is between them is not. `clean`: the old background's
-    /// colour is taken out of what is half see-through, in a copy of the
-    /// picture. As a command, to be tried before it is kept.
-    pub fn refined_edge(
-        &mut self,
-        id: NodeId,
-        reach: f32,
-        clean: bool,
-    ) -> Result<Command, EngineError> {
-        self.unlocked(id)?;
-        let none = |why: &str| Err(EngineError::BadCommand(why.into()));
-        let node = self.doc.node(id)?.clone();
-        let NodeKind::Raster(picture) = &node.kind else {
-            return none("pick the photograph that is cut out: only a picture's edge can be worked out from it");
-        };
-        let Some(mask) = &node.mask else {
-            return none("cut it out first (Layer \u{203a} Mask \u{203a} Reveal selection): there is no edge to work on yet");
-        };
-        if picture.projective().is_some() {
-            return none(
-                "its corners have been moved: put them back first (Layer \u{203a} Reset corners)",
-            );
-        }
-        let (w, h) = (picture.width, picture.height);
-        let Some(space) = chitrakar_render::invert(node.transform) else {
-            return none("that layer is squashed flat");
-        };
-        let rgba = match self.doc.drawn(&picture.resource_id) {
-            Some(r) if (r.width, r.height) == (w, h) => r.rgba8.clone(),
-            _ => return none("that photograph is too large to have been opened whole"),
-        };
-        let clip = ClipRect {
-            x0: 0,
-            y0: 0,
-            x1: w,
-            y1: h,
-        };
-        let keep = chitrakar_render::mask_plane_over(&self.doc, mask, space, clip, (w, h));
-        // What there is round the edge, and no more of a large photograph.
-        let soft = |c: &f32| (0.004..0.996).contains(c);
-        let (cw, ch) = (w as usize, h as usize);
-        let (mut l, mut t, mut r, mut b) = (cw, ch, 0usize, 0usize);
-        for y in 0..ch {
-            let row = &keep[y * cw..][..cw];
-            let above = (y > 0).then(|| &keep[(y - 1) * cw..][..cw]);
-            for x in 0..cw {
-                let c = row[x];
-                let turns = soft(&c)
-                    || (x > 0 && (c - row[x - 1]).abs() > 0.5)
-                    || above.is_some_and(|up| (c - up[x]).abs() > 0.5);
-                if turns {
-                    (l, t, r, b) = (l.min(x), t.min(y), r.max(x + 1), b.max(y + 1));
-                }
-            }
-        }
-        if r <= l || b <= t {
-            return none("its mask has no edge on it to work on");
-        }
-        let room = (reach.clamp(1.0, 250.0) * 3.0).ceil() as usize + 4;
-        let (l, t) = (l.saturating_sub(room), t.saturating_sub(room));
-        let (r, b) = ((r + room).min(cw), (b + room).min(ch));
-        let (pw, ph) = (r - l, b - t);
-        let mut part = Vec::with_capacity(pw * ph * 4);
-        let mut held = Vec::with_capacity(pw * ph);
-        for y in t..b {
-            part.extend_from_slice(&rgba[(y * cw + l) * 4..(y * cw + r) * 4]);
-            held.extend_from_slice(&keep[y * cw + l..y * cw + r]);
-        }
-        let told = chitrakar_render::refine::refined(&part, &held, pw, ph, reach);
-        let mut whole = keep;
-        for y in 0..ph {
-            whole[(y + t) * cw + l..][..pw].copy_from_slice(&told[y * pw..][..pw]);
-        }
-        let mut grey = Vec::with_capacity(cw * ch * 4);
-        for c in &whole {
-            grey.extend([255, 255, 255, (c.clamp(0.0, 1.0) * 255.0).round() as u8]);
-        }
-        let resource_id = self.doc.add_resource(w, h, grey);
-        self.tried.push(resource_id.clone());
-        let mut cmds = vec![Command::SetMask {
-            id,
-            mask: Some(Box::new(chitrakar_doc::Mask {
-                kind: chitrakar_doc::MaskKind::Raster {
-                    resource_id,
-                    width: w,
-                    height: h,
-                    transform: node.transform,
-                },
-                invert: false,
-                feather: 0.0,
-            })),
-        }];
-        if clean {
-            let part = chitrakar_render::refine::cleaned(&part, &told, pw, ph, reach);
-            let mut picture = picture.clone();
-            let mut rgba = rgba.to_vec();
-            for y in 0..ph {
-                rgba[((y + t) * cw + l) * 4..][..pw * 4]
-                    .copy_from_slice(&part[y * pw * 4..][..pw * 4]);
-            }
-            picture.resource_id = self.doc.add_resource(w, h, rgba);
-            self.tried.push(picture.resource_id.clone());
-            cmds.push(Command::SetKind {
-                id,
-                kind: Box::new(NodeKind::Raster(picture)),
-            });
-        }
-        Ok(Command::Batch(cmds))
     }
 
     /// The offset that stands a text layer at the start, the middle or the

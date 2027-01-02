@@ -305,8 +305,17 @@ is "in hand" (`maskHeld` in App.tsx): the brush and the eraser work in it
 and its box has its handles. Otherwise a cut-out's box is that of what its
 mask shows (`held_bounds_of`). A heal's shift of tone is worked out by cells
 along the stroke (`HealTones` in core/render, and the `fs_heal_*` passes of
-the shader, which change together). Refine edge (`core/render/src/refine.rs`,
-`Session::refined_edge`) works a cut-out's edge out again from its photograph.
+the shader, which change together).
+
+Select › Select and Mask (`app/src/SelectAndMask.tsx`, Ctrl+Alt+R; Layer ›
+Mask › Refine edge opens it too) works on the edge of what is picked, or of the
+picked layer's mask. The engine holds it in `Session::matting`
+(`core/engine/src/matting.rs`): the photograph at halved sizes, what is kept,
+and the window's own brush strokes with their own undo; `matte_view` works out
+only the part in view, at the size it is seen, and nothing in the document
+changes before `matte_finish` (a selection, the mask, or a new layer with one;
+one step). The sums are `Edge` in `core/render/src/refine.rs`. While it is open
+the rest of the editor is `inert` and `.matte-window` counts as a window.
 
 A document's pages are frames: Image › Pages › Add a page (`Session::add_page`)
 puts what is on the bare page into a first one, and `frames_are_pages`

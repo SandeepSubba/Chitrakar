@@ -34310,14 +34310,15 @@ assert(
     );
   const bare = await seen(93, 57);
   await menuClick("Layer", "Refine edge…");
-  const win = page.locator('[role="dialog"][aria-label="Refine edge"]');
+  const win = page.locator('[role="dialog"][aria-label="Select and Mask"]');
   await win.waitFor();
-  await win.locator('input[aria-label="Refine reach"]').fill("24");
+  assert((await win.locator('select[aria-label="Output to"]').inputValue()) === "mask", "a mask's edge is given back to the mask");
+  await win.locator('input[aria-label="Radius"]').fill("24");
   await page.waitForTimeout(400);
-  await win.locator("button.primary:not([disabled])").waitFor();
   const before = await page.locator(".history li:not(.future)").count();
   await win.locator("button.primary").click();
-  await page.waitForTimeout(400);
+  await win.waitFor({ state: "detached" });
+  await page.waitForTimeout(300);
   const strand = await seen(93, 57);
   const gap = await seen(97, 57);
   assert(bare < 8 && strand > 80 && gap < strand / 3 && (await page.locator(".history li:not(.future)").count()) === before + 1, `a strand past the edge is kept and the ground beside it is not (${bare}; ${strand}; ${gap})`);
@@ -34325,6 +34326,9 @@ assert(
   await page.waitForTimeout(300);
   await menuClick("Layer", "Refine edge…");
   await win.waitFor();
+  await page.waitForTimeout(500);
+  await win.locator('input[aria-label="Radius"]').fill("24");
+  await page.keyboard.press("y");
   await page.waitForTimeout(500);
   await win.locator('button:text-is("Cancel")').click();
   await page.waitForTimeout(300);
@@ -35963,6 +35967,144 @@ assert(
   await windowRow(/^History/);
   const seen = await p.locator("aside.panel .history h2").boundingBox();
   assert(seen && seen.y > 60 && seen.y < 880, `Window › History brings the panel back at its steps (${seen?.y})`);
+  await ctx.close();
+}
+
+// 9hk. Select and Mask: what is picked out of a photograph taken into a window
+// of its own, its hair found, brushed at, seen on each ground, and made a layer
+// with a mask; and the bar's selection settings side by side, Feather named
+// among them.
+{
+  const ctx = await browser.newContext({ viewport: { width: 1440, height: 900 } });
+  const p = await ctx.newPage();
+  const asked = [];
+  p.on("dialog", (d) => {
+    asked.push(d.message());
+    void d.accept();
+  });
+  await p.goto("http://localhost:8123/");
+  await p.waitForSelector("#engine-canvas");
+  await p.waitForTimeout(900);
+  await p.keyboard.press("Control+Alt+r");
+  await p.waitForTimeout(200);
+  assert(asked.length === 1 && /select something first/.test(asked[0]), `with nothing picked it says what to do (${asked})`);
+  // A head with hairs standing out of it, brown on blue.
+  const png = await p.evaluate(() => {
+    const c = document.createElement("canvas");
+    [c.width, c.height] = [600, 400];
+    const x = c.getContext("2d");
+    x.fillStyle = "#9cc4dd";
+    x.fillRect(0, 0, 600, 400);
+    x.fillStyle = "#5a3a22";
+    x.beginPath();
+    x.arc(300, 200, 80, 0, 7);
+    x.fill();
+    for (let y = 130; y <= 270; y += 12) x.fillRect(180, y, 240, 4);
+    return c.toDataURL().split(",")[1];
+  });
+  await p.setInputFiles('input[accept^="image/*,"]', { name: "head.png", mimeType: "image/png", buffer: Buffer.from(png, "base64") });
+  await p.waitForTimeout(700);
+  const r = await p.locator("#engine-page").boundingBox();
+  const k = r.width / 600;
+  const at = (x, y) => [r.x + x * k, r.y + y * k];
+  const pull = async (a, b) => {
+    await p.mouse.move(...a);
+    await p.mouse.down();
+    await p.mouse.move(...b, { steps: 8 });
+    await p.mouse.up();
+    await p.waitForTimeout(250);
+  };
+  await p.keyboard.press("m");
+  await pull(at(205, 105), at(395, 295));
+  // The bar: Feather, Grow by, Wash, Save selection, with no holes between.
+  const bar = p.locator('.topbar-tools .tool-options[aria-label="Tool options"]');
+  const parts = await bar.evaluate((el) =>
+    [...el.children].map((c) => [c.textContent.trim(), c.getBoundingClientRect().left, c.getBoundingClientRect().right]).filter(([, l, r]) => r > l),
+  );
+  const from = parts.findIndex(([t]) => t.startsWith("Feather"));
+  const row = parts.slice(from, from + 5);
+  assert(row.map(([t]) => t.split(" ")[0]).join() === "Featherpx,Grow,Wash,Save,Select", `what is done with a selection, in order (${row.map(([t]) => t)})`);
+  assert(row.every(([, l], i) => i === 0 || l - row[i - 1][2] < 24), `and side by side (${row.map(([, l, r]) => `${Math.round(l)}-${Math.round(r)}`)})`);
+  assert((await p.locator('.toolbar [aria-label="Selection feather"]').count()) === 0 && (await bar.locator('[aria-label="Selection feather"]').count()) === 1, "and the rail has no number without a name");
+
+  await p.keyboard.press("Control+Alt+r");
+  const w = p.locator('[role="dialog"][aria-label="Select and Mask"]');
+  await w.waitFor();
+  await p.waitForTimeout(500);
+  const seen = (x, y) =>
+    p.evaluate(
+      ([X, Y]) => {
+        const el = document.querySelector(".matte-stage canvas");
+        const b = el.getBoundingClientRect();
+        const q = el.width / b.width;
+        return [...el.getContext("2d").getImageData(Math.round((X - b.x) * q), Math.round((Y - b.y) * q), 1, 1).data].slice(0, 3);
+      },
+      at(x, y),
+    );
+  const near = (c, d, by = 24) => c.every((v, i) => Math.abs(v - d[i]) <= by);
+  const [hair, gap, brown, blue] = [[190, 156], [190, 162], [90, 58, 34], [156, 196, 221]];
+  assert(near(await seen(300, 200), brown, 4) && near(await seen(212, 162), blue, 4) && !near(await seen(...gap), blue), `what is picked is clear of the red, and the rest under it (${await seen(...gap)})`);
+  // The editor's own keys and tools wait.
+  const layers = await p.locator(".layer-list li").count();
+  await p.keyboard.press("Delete");
+  await p.keyboard.press("k");
+  await p.waitForTimeout(400);
+  assert((await p.locator(".layer-list li").count()) === layers && (await w.locator('select[aria-label="Show it"]').inputValue()) === "mask", "its keys are its own");
+  const lit = async (x, y) => (await seen(x, y))[0];
+  assert((await lit(300, 200)) === 255 && (await lit(...hair)) === 0, "as a mask it is white on black");
+  // Looked for from the edge: the hairs are found, and the ground between goes.
+  await w.locator('input[aria-label="Radius"]').fill("30");
+  await p.waitForTimeout(600);
+  const found = [await lit(...hair), await lit(...gap), await lit(212, 162)];
+  assert(found[0] > 190 && found[1] < 30 && found[2] < 60, `a radius finds the hair (${found})`);
+  await w.locator('button:text-is("Reset")').click();
+  await p.waitForTimeout(400);
+  assert((await lit(...hair)) === 0 && (await lit(212, 162)) === 255, "Reset puts it back");
+  // Or under the edge brush, where it goes and no further.
+  await w.locator('input[aria-label="Brush size"]').fill("60");
+  await w.locator("h2").click();
+  await pull(at(200, 130), at(200, 210));
+  await p.waitForTimeout(400);
+  const brushed = [await lit(...hair), await lit(...gap), await lit(408, 156)];
+  assert(brushed[0] > 190 && brushed[1] < 40 && brushed[2] === 0, `the edge brush finds it where it is painted (${brushed})`);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(400);
+  assert((await lit(...hair)) === 0 && (await p.locator('.matte-window button[aria-label="Redo stroke"]:not([disabled])').count()) === 1, "its strokes are undone in it");
+  await p.keyboard.press("Control+Shift+z");
+  await p.keyboard.press("b");
+  await pull(at(480, 60), at(520, 60));
+  await p.keyboard.press("e");
+  await pull(at(300, 200), at(301, 200));
+  await p.waitForTimeout(400);
+  assert((await lit(500, 60)) === 255 && (await lit(300, 200)) === 0, "painted in, and painted out");
+  await p.keyboard.press("Control+z");
+  await p.keyboard.press("Control+z");
+  // The page moves under the space bar, and nothing is painted.
+  await p.keyboard.down(" ");
+  await pull(at(500, 300), at(520, 300));
+  await p.keyboard.up(" ");
+  const moved = await p.locator("#engine-page").boundingBox();
+  assert(Math.abs(moved.x - r.x - 20 * k) < 2, `the space bar moves the page (${moved.x - r.x})`);
+  await pull([...at(520, 300)], [...at(520, 300)]);
+  await p.keyboard.press("Control+z");
+  // Its colours cleaned go to a layer, not to a selection.
+  await p.keyboard.press("t");
+  await w.locator("text=Decontaminate colours").click();
+  assert((await w.locator('select[aria-label="Output to"]').inputValue()) === "layer", "cleaned colours make a layer");
+  const steps = await p.locator(".history li:not(.future)").count();
+  await p.keyboard.press("Enter");
+  await w.waitFor({ state: "detached" });
+  await p.waitForTimeout(500);
+  const after = [await p.locator(".layer-list li").count(), await p.locator(".history li:not(.future)").count(), await p.locator(".ants polygon").count()];
+  assert(after[0] === layers + 1 && after[1] === steps + 1 && after[2] === 0, `OK makes the layer, in one step, and lets the selection go (${after})`);
+  await p.keyboard.press("Control+z");
+  await p.waitForTimeout(300);
+  assert((await p.locator(".layer-list li").count()) === layers && (await p.locator(".ants polygon").count()) > 0, "and Undo takes back the whole of it");
+  await p.keyboard.press("Control+Alt+r");
+  await w.waitFor();
+  await p.keyboard.press("Escape");
+  await w.waitFor({ state: "detached" });
+  assert((await p.locator(".topbar-tools").evaluate((el) => el.inert)) === false && (await p.locator(".ants polygon").count()) > 0, "Escape closes it and leaves everything as it was");
   await ctx.close();
 }
 

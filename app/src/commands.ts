@@ -90,6 +90,8 @@ export const ROW_CHORDS: Readonly<MenuKeys> = {
   "Adjustment-hue-saturation": "mod+u",
   "Adjustment-colour-balance": "mod+b",
   "Adjustment-invert": "mod+i",
+  // Photoshop's own.
+  "select-and-mask": "mod+alt+r",
   guides: "mod+;",
   "hide-panels": "mod+\\",
   // Only where the row is: the shell's own title bar on Windows and Linux.
